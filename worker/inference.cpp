@@ -10,25 +10,31 @@
 #include <thread>
 #include <vector>
 
-namespace shard {
+namespace shard
+{
 
-InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_size,
-                                 int threads) {
+InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_size, int threads)
+{
     llama_backend_init();
     backend_initialized_ = true;
-    try {
+    try
+    {
         llama_model_params model_params = llama_model_default_params();
         model_params.n_gpu_layers = 0;
         model_ = llama_model_load_from_file(model_path.c_str(), model_params);
-        if (model_ == nullptr) {
+        if (model_ == nullptr)
+        {
             throw std::runtime_error("could not load GGUF model: " + model_path);
         }
 
         const int trained_context = llama_model_n_ctx_train(model_);
-        if (context_size == 0) {
-            context_size = trained_context > 0 ? static_cast<std::uint32_t>(trained_context) : 2048U;
+        if (context_size == 0)
+        {
+            context_size =
+                trained_context > 0 ? static_cast<std::uint32_t>(trained_context) : 2048U;
         }
-        if (trained_context > 0 && context_size > static_cast<std::uint32_t>(trained_context)) {
+        if (trained_context > 0 && context_size > static_cast<std::uint32_t>(trained_context))
+        {
             throw std::runtime_error("requested context exceeds the model training context");
         }
 
@@ -39,15 +45,20 @@ InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_s
         context_params.n_threads_batch = threads;
         context_params.no_perf = true;
         context_ = llama_init_from_model(model_, context_params);
-        if (context_ == nullptr) {
+        if (context_ == nullptr)
+        {
             throw std::runtime_error("could not create llama.cpp inference context");
         }
-    } catch (...) {
-        if (context_ != nullptr) {
+    }
+    catch (...)
+    {
+        if (context_ != nullptr)
+        {
             llama_free(context_);
             context_ = nullptr;
         }
-        if (model_ != nullptr) {
+        if (model_ != nullptr)
+        {
             llama_model_free(model_);
             model_ = nullptr;
         }
@@ -57,111 +68,143 @@ InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_s
     }
 }
 
-InferenceEngine::~InferenceEngine() {
-    if (context_ != nullptr) {
+InferenceEngine::~InferenceEngine()
+{
+    if (context_ != nullptr)
+    {
         llama_free(context_);
     }
-    if (model_ != nullptr) {
+    if (model_ != nullptr)
+    {
         llama_model_free(model_);
     }
-    if (backend_initialized_) {
+    if (backend_initialized_)
+    {
         llama_backend_free();
     }
 }
 
-std::uint32_t InferenceEngine::context_size() const noexcept {
+std::uint32_t InferenceEngine::context_size() const noexcept
+{
     return context_ == nullptr ? 0U : llama_n_ctx(context_);
 }
 
-std::string InferenceEngine::generate(std::string_view prompt,
-                                      std::uint32_t max_tokens) {
-    if (prompt.empty() || !is_valid_utf8(prompt)) {
+std::string InferenceEngine::generate(std::string_view prompt, std::uint32_t max_tokens)
+{
+    if (prompt.empty() || !is_valid_utf8(prompt))
+    {
         throw std::invalid_argument("prompt must be non-empty valid UTF-8");
     }
-    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens) {
+    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens)
+    {
         throw std::invalid_argument("max_tokens must be between 1 and 256");
     }
 
-    const llama_vocab* vocab = llama_model_get_vocab(model_);
-    const int required = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()),
-                                        nullptr, 0, true, false);
-    if (required == INT32_MIN || required >= 0) {
+    const llama_vocab *vocab = llama_model_get_vocab(model_);
+    const int required = llama_tokenize(
+        vocab, prompt.data(), static_cast<int32_t>(prompt.size()), nullptr, 0, true, false);
+    if (required == INT32_MIN || required >= 0)
+    {
         throw std::runtime_error("could not determine prompt token count");
     }
     std::vector<llama_token> tokens(static_cast<std::size_t>(-required));
-    const int token_count = llama_tokenize(
-        vocab, prompt.data(), static_cast<int32_t>(prompt.size()), tokens.data(),
-        static_cast<int32_t>(tokens.size()), true, false);
-    if (token_count < 0) {
+    const int token_count = llama_tokenize(vocab,
+                                           prompt.data(),
+                                           static_cast<int32_t>(prompt.size()),
+                                           tokens.data(),
+                                           static_cast<int32_t>(tokens.size()),
+                                           true,
+                                           false);
+    if (token_count < 0)
+    {
         throw std::runtime_error("could not tokenize prompt");
     }
     tokens.resize(static_cast<std::size_t>(token_count));
-    if (tokens.empty()) {
+    if (tokens.empty())
+    {
         throw std::runtime_error("prompt produced no tokens");
     }
-    if (tokens.size() + max_tokens > context_size()) {
+    if (tokens.size() + max_tokens > context_size())
+    {
         throw std::invalid_argument("prompt and requested output exceed model context capacity");
     }
 
     llama_memory_clear(llama_get_memory(context_), true);
-    llama_sampler* sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    if (sampler == nullptr) {
+    llama_sampler *sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (sampler == nullptr)
+    {
         throw std::runtime_error("could not create llama.cpp sampler");
     }
-    struct SamplerGuard {
-        llama_sampler* value;
-        ~SamplerGuard() { llama_sampler_free(value); }
+    struct SamplerGuard
+    {
+        llama_sampler *value;
+        ~SamplerGuard()
+        {
+            llama_sampler_free(value);
+        }
     } sampler_guard{sampler};
     llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
 
     llama_batch batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
     llama_token generated_token = LLAMA_TOKEN_NULL;
-    if (llama_model_has_encoder(model_)) {
-        if (llama_encode(context_, batch) != 0) {
+    if (llama_model_has_encoder(model_))
+    {
+        if (llama_encode(context_, batch) != 0)
+        {
             throw std::runtime_error("llama.cpp failed to encode the prompt");
         }
         generated_token = llama_model_decoder_start_token(model_);
-        if (generated_token == LLAMA_TOKEN_NULL) {
+        if (generated_token == LLAMA_TOKEN_NULL)
+        {
             generated_token = llama_vocab_bos(vocab);
         }
         batch = llama_batch_get_one(&generated_token, 1);
     }
 
     std::string output;
-    for (std::uint32_t index = 0; index < max_tokens; ++index) {
+    for (std::uint32_t index = 0; index < max_tokens; ++index)
+    {
         const int decode_result = llama_decode(context_, batch);
-        if (decode_result != 0) {
+        if (decode_result != 0)
+        {
             throw std::runtime_error("llama.cpp decode failed with code " +
                                      std::to_string(decode_result));
         }
         generated_token = llama_sampler_sample(sampler, context_, -1);
-        if (llama_vocab_is_eog(vocab, generated_token)) {
+        if (llama_vocab_is_eog(vocab, generated_token))
+        {
             break;
         }
 
         char small_buffer[256];
-        int piece_size = llama_token_to_piece(vocab, generated_token, small_buffer,
-                                              sizeof(small_buffer), 0, false);
-        if (piece_size < 0) {
+        int piece_size = llama_token_to_piece(
+            vocab, generated_token, small_buffer, sizeof(small_buffer), 0, false);
+        if (piece_size < 0)
+        {
             std::vector<char> piece(static_cast<std::size_t>(-piece_size));
-            piece_size = llama_token_to_piece(vocab, generated_token, piece.data(),
-                                              static_cast<int32_t>(piece.size()), 0, false);
-            if (piece_size < 0) {
+            piece_size = llama_token_to_piece(
+                vocab, generated_token, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+            if (piece_size < 0)
+            {
                 throw std::runtime_error("could not convert generated token to UTF-8");
             }
             output.append(piece.data(), static_cast<std::size_t>(piece_size));
-        } else {
+        }
+        else
+        {
             output.append(small_buffer, static_cast<std::size_t>(piece_size));
         }
-        if (output.size() > kMaxPayloadSize) {
+        if (output.size() > kMaxPayloadSize)
+        {
             throw std::runtime_error("generated response exceeds the 1 MiB payload limit");
         }
         batch = llama_batch_get_one(&generated_token, 1);
     }
-    if (!is_valid_utf8(output)) {
+    if (!is_valid_utf8(output))
+    {
         throw std::runtime_error("model generated invalid UTF-8 output");
     }
     return output;
 }
 
-}  // namespace shard
+} // namespace shard

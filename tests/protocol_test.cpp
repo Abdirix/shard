@@ -13,12 +13,15 @@
 #include <unistd.h>
 #include <vector>
 
-namespace {
+namespace
+{
 
 int failures = 0;
 
-void check(bool condition, const char* expression, int line) {
-    if (!condition) {
+void check(bool condition, const char *expression, int line)
+{
+    if (!condition)
+    {
         std::cerr << "FAIL line " << line << ": " << expression << '\n';
         ++failures;
     }
@@ -26,30 +29,38 @@ void check(bool condition, const char* expression, int line) {
 
 #define CHECK(expression) check((expression), #expression, __LINE__)
 
-template <typename Function>
-void expect_error(Function&& function, std::string_view fragment) {
-    try {
+template <typename Function> void expect_error(Function &&function, std::string_view fragment)
+{
+    try
+    {
         function();
         CHECK(false);
-    } catch (const std::exception& error) {
+    }
+    catch (const std::exception &error)
+    {
         CHECK(std::string_view(error.what()).find(fragment) != std::string_view::npos);
     }
 }
 
-struct SocketPair {
+struct SocketPair
+{
     int value[2] = {-1, -1};
-    SocketPair() {
-        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, value) != 0) {
+    SocketPair()
+    {
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, value) != 0)
+        {
             throw std::runtime_error("socketpair failed");
         }
     }
-    ~SocketPair() {
+    ~SocketPair()
+    {
         ::close(value[0]);
         ::close(value[1]);
     }
 };
 
-void test_request_round_trip() {
+void test_request_round_trip()
+{
     SocketPair sockets;
     const auto request = shard::make_infer_request("Hello, 世界", 42);
     std::thread sender([&] { shard::send_message(sockets.value[0], request); });
@@ -60,26 +71,31 @@ void test_request_round_trip() {
     CHECK(decoded.prompt == "Hello, 世界");
 }
 
-void test_fragmented_read() {
+void test_fragmented_read()
+{
     SocketPair sockets;
     const auto request = shard::make_infer_request("fragment me", 8);
     const std::uint32_t network_size = htonl(static_cast<std::uint32_t>(request.payload.size()));
     std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(request.type)};
-    const auto* size_bytes = reinterpret_cast<const std::uint8_t*>(&network_size);
+    const auto *size_bytes = reinterpret_cast<const std::uint8_t *>(&network_size);
     bytes.insert(bytes.end(), size_bytes, size_bytes + sizeof(network_size));
     bytes.insert(bytes.end(), request.payload.begin(), request.payload.end());
-    std::thread sender([&] {
-        for (const std::uint8_t byte : bytes) {
-            shard::write_all(sockets.value[0], &byte, 1);
-        }
-    });
+    std::thread sender(
+        [&]
+        {
+            for (const std::uint8_t byte : bytes)
+            {
+                shard::write_all(sockets.value[0], &byte, 1);
+            }
+        });
     const auto decoded = shard::parse_infer_request(shard::receive_message(sockets.value[1]));
     sender.join();
     CHECK(decoded.prompt == "fragment me");
     CHECK(decoded.max_tokens == 8);
 }
 
-void test_validation() {
+void test_validation()
+{
     expect_error([] { (void)shard::make_infer_request("", 1); }, "empty");
     expect_error([] { (void)shard::make_infer_request("x", 0); }, "between");
     expect_error([] { (void)shard::make_infer_request("x", 257); }, "between");
@@ -92,16 +108,16 @@ void test_validation() {
     shard::Message short_request{shard::MessageType::InferRequest, {0, 0, 0, 1}};
     expect_error([&] { (void)shard::parse_infer_request(short_request); }, "prompt");
 
-    shard::Message excessive_tokens{
-        shard::MessageType::InferRequest, {0, 0, 1, 1, static_cast<std::uint8_t>('x')}};
+    shard::Message excessive_tokens{shard::MessageType::InferRequest,
+                                    {0, 0, 1, 1, static_cast<std::uint8_t>('x')}};
     expect_error([&] { (void)shard::parse_infer_request(excessive_tokens); }, "between");
 
-    shard::Message invalid_text{
-        shard::MessageType::InferResponse, {0xED, 0xA0, 0x80}};
+    shard::Message invalid_text{shard::MessageType::InferResponse, {0xED, 0xA0, 0x80}};
     expect_error([&] { (void)shard::parse_text_message(invalid_text); }, "UTF-8");
 }
 
-void test_oversize_rejected_before_body() {
+void test_oversize_rejected_before_body()
+{
     SocketPair sockets;
     std::uint8_t header[shard::kHeaderSize]{};
     header[0] = static_cast<std::uint8_t>(shard::MessageType::InferRequest);
@@ -111,7 +127,8 @@ void test_oversize_rejected_before_body() {
     expect_error([&] { (void)shard::receive_message(sockets.value[1]); }, "1 MiB");
 }
 
-void test_bad_type_and_disconnect() {
+void test_bad_type_and_disconnect()
+{
     SocketPair sockets;
     const std::uint8_t bad_header[shard::kHeaderSize] = {0x44, 0, 0, 0, 0};
     shard::write_all(sockets.value[0], bad_header, sizeof(bad_header));
@@ -124,22 +141,25 @@ void test_bad_type_and_disconnect() {
     expect_error([&] { (void)shard::receive_message(partial.value[1]); }, "closed");
 }
 
-void test_read_timeout() {
+void test_read_timeout()
+{
     SocketPair sockets;
     shard::set_socket_timeouts(sockets.value[1], 1);
     expect_error([&] { (void)shard::receive_message(sockets.value[1]); }, "timed out");
 }
 
-}  // namespace
+} // namespace
 
-int main() {
+int main()
+{
     test_request_round_trip();
     test_fragmented_read();
     test_validation();
     test_oversize_rejected_before_body();
     test_bad_type_and_disconnect();
     test_read_timeout();
-    if (failures != 0) {
+    if (failures != 0)
+    {
         std::cerr << failures << " protocol test(s) failed\n";
         return 1;
     }

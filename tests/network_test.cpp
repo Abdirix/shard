@@ -10,29 +10,36 @@
 #include <sys/socket.h>
 #include <thread>
 
-namespace {
+namespace
+{
 
 int failures = 0;
 
-void check(bool condition, const char* expression, int line) {
-    if (!condition) {
+void check(bool condition, const char *expression, int line)
+{
+    if (!condition)
+    {
         std::cerr << "FAIL line " << line << ": " << expression << '\n';
         ++failures;
     }
 }
 #define CHECK(expression) check((expression), #expression, __LINE__)
 
-template <typename Function>
-void expect_error(Function&& function, std::string_view fragment) {
-    try {
+template <typename Function> void expect_error(Function &&function, std::string_view fragment)
+{
+    try
+    {
         function();
         CHECK(false);
-    } catch (const std::exception& error) {
+    }
+    catch (const std::exception &error)
+    {
         CHECK(std::string_view(error.what()).find(fragment) != std::string_view::npos);
     }
 }
 
-void test_endpoint_parser() {
+void test_endpoint_parser()
+{
     CHECK(shard::parse_loopback_endpoint("127.0.0.1:9000") == 9000);
     CHECK(shard::parse_loopback_endpoint("localhost:65535") == 65535);
     expect_error([] { (void)shard::parse_loopback_endpoint("0.0.0.0:9000"); }, "localhost");
@@ -40,49 +47,64 @@ void test_endpoint_parser() {
     expect_error([] { (void)shard::parse_loopback_endpoint("localhost:nope"); }, "number");
 }
 
-void test_mock_worker_response() {
+void test_mock_worker_response()
+{
     shard::UniqueFd listener = shard::create_loopback_listener(0);
     const std::uint16_t port = shard::listener_port(listener.get());
     std::exception_ptr server_error;
-    std::thread server([&] {
-        try {
-            shard::UniqueFd client(::accept(listener.get(), nullptr, nullptr));
-            if (!client) {
-                throw std::runtime_error("accept failed");
+    std::thread server(
+        [&]
+        {
+            try
+            {
+                shard::UniqueFd client(::accept(listener.get(), nullptr, nullptr));
+                if (!client)
+                {
+                    throw std::runtime_error("accept failed");
+                }
+                shard::set_socket_timeouts(client.get(), 2);
+                const auto request =
+                    shard::parse_infer_request(shard::receive_message(client.get()));
+                CHECK(request.prompt == "What is Linux?");
+                CHECK(request.max_tokens == 12);
+                shard::send_message(
+                    client.get(),
+                    shard::make_text_message(shard::MessageType::InferResponse, "A kernel."));
             }
-            shard::set_socket_timeouts(client.get(), 2);
-            const auto request = shard::parse_infer_request(shard::receive_message(client.get()));
-            CHECK(request.prompt == "What is Linux?");
-            CHECK(request.max_tokens == 12);
-            shard::send_message(client.get(), shard::make_text_message(
-                shard::MessageType::InferResponse, "A kernel."));
-        } catch (...) {
-            server_error = std::current_exception();
-        }
-    });
+            catch (...)
+            {
+                server_error = std::current_exception();
+            }
+        });
     const std::string response = shard::infer_remote(port, "What is Linux?", 12, 2);
     server.join();
-    if (server_error) {
+    if (server_error)
+    {
         std::rethrow_exception(server_error);
     }
     CHECK(response == "A kernel.");
 }
 
-void test_worker_error_propagation() {
+void test_worker_error_propagation()
+{
     shard::UniqueFd listener = shard::create_loopback_listener(0);
     const std::uint16_t port = shard::listener_port(listener.get());
-    std::thread server([&] {
-        shard::UniqueFd client(::accept(listener.get(), nullptr, nullptr));
-        (void)shard::receive_message(client.get());
-        shard::send_message(client.get(), shard::make_text_message(
-            shard::MessageType::Error, "context capacity exceeded"));
-    });
+    std::thread server(
+        [&]
+        {
+            shard::UniqueFd client(::accept(listener.get(), nullptr, nullptr));
+            (void)shard::receive_message(client.get());
+            shard::send_message(
+                client.get(),
+                shard::make_text_message(shard::MessageType::Error, "context capacity exceeded"));
+        });
     expect_error([&] { (void)shard::infer_remote(port, "prompt", 3, 2); },
                  "context capacity exceeded");
     server.join();
 }
 
-void test_connection_failure() {
+void test_connection_failure()
+{
     shard::UniqueFd listener = shard::create_loopback_listener(0);
     const std::uint16_t unused_port = shard::listener_port(listener.get());
     listener.reset();
@@ -90,19 +112,24 @@ void test_connection_failure() {
                  "could not connect");
 }
 
-}  // namespace
+} // namespace
 
-int main() {
-    try {
+int main()
+{
+    try
+    {
         test_endpoint_parser();
         test_mock_worker_response();
         test_worker_error_propagation();
         test_connection_failure();
-    } catch (const std::exception& error) {
+    }
+    catch (const std::exception &error)
+    {
         std::cerr << "Unexpected test error: " << error.what() << '\n';
         return 1;
     }
-    if (failures != 0) {
+    if (failures != 0)
+    {
         std::cerr << failures << " network test(s) failed\n";
         return 1;
     }

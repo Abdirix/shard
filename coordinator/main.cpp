@@ -10,83 +10,110 @@
 #include <string>
 #include <string_view>
 
-namespace {
+namespace
+{
 
-struct Options {
+struct Options
+{
     std::uint16_t port = 9000;
     std::string prompt;
     std::uint32_t max_tokens = 64;
     int timeout_seconds = 300;
 };
 
-[[noreturn]] void usage(const char* program, int status) {
-    std::ostream& out = status == 0 ? std::cout : std::cerr;
+[[noreturn]] void usage(const char *program, int status)
+{
+    std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
         << " --worker 127.0.0.1:PORT --prompt TEXT [--max-tokens 1..256]"
            " [--timeout SECONDS]\n";
     std::exit(status);
 }
 
-unsigned long parse_number(std::string_view text, std::string_view name) {
+unsigned long parse_number(std::string_view text, std::string_view name)
+{
     std::size_t consumed = 0;
     unsigned long value = 0;
-    try {
+    try
+    {
         value = std::stoul(std::string(text), &consumed);
-    } catch (const std::exception&) {
+    }
+    catch (const std::exception &)
+    {
         throw std::invalid_argument(std::string(name) + " must be a number");
     }
-    if (consumed != text.size()) {
+    if (consumed != text.size())
+    {
         throw std::invalid_argument(std::string(name) + " must be a number");
     }
     return value;
 }
 
-Options parse_options(int argc, char** argv) {
+Options parse_options(int argc, char **argv)
+{
     Options options;
     bool worker_set = false;
-    for (int index = 1; index < argc; ++index) {
+    for (int index = 1; index < argc; ++index)
+    {
         const std::string_view argument = argv[index];
-        if (argument == "--help" || argument == "-h") {
+        if (argument == "--help" || argument == "-h")
+        {
             usage(argv[0], 0);
         }
-        if (index + 1 >= argc) {
+        if (index + 1 >= argc)
+        {
             throw std::invalid_argument(std::string(argument) + " requires a value");
         }
         const std::string_view value = argv[++index];
-        if (argument == "--worker") {
+        if (argument == "--worker")
+        {
             options.port = shard::parse_loopback_endpoint(value);
             worker_set = true;
-        } else if (argument == "--prompt") {
+        }
+        else if (argument == "--prompt")
+        {
             options.prompt = value;
-        } else if (argument == "--max-tokens") {
+        }
+        else if (argument == "--max-tokens")
+        {
             const auto parsed = parse_number(value, "max-tokens");
-            if (parsed == 0 || parsed > shard::kMaxGenerationTokens) {
+            if (parsed == 0 || parsed > shard::kMaxGenerationTokens)
+            {
                 throw std::invalid_argument("max-tokens must be between 1 and 256");
             }
             options.max_tokens = static_cast<std::uint32_t>(parsed);
-        } else if (argument == "--timeout") {
+        }
+        else if (argument == "--timeout")
+        {
             const auto parsed = parse_number(value, "timeout");
-            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
+            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
+            {
                 throw std::invalid_argument("timeout must be a positive number of seconds");
             }
             options.timeout_seconds = static_cast<int>(parsed);
-        } else {
+        }
+        else
+        {
             throw std::invalid_argument("unknown option: " + std::string(argument));
         }
     }
-    if (!worker_set) {
+    if (!worker_set)
+    {
         throw std::invalid_argument("--worker is required");
     }
-    if (options.prompt.empty()) {
+    if (options.prompt.empty())
+    {
         throw std::invalid_argument("--prompt is required and must not be empty");
     }
     return options;
 }
 
-}  // namespace
+} // namespace
 
-int main(int argc, char** argv) {
-    try {
+int main(int argc, char **argv)
+{
+    try
+    {
         const Options options = parse_options(argc, argv);
         std::cout << "[TX] Sending inference request\n";
         const std::string response = shard::infer_remote(
@@ -94,7 +121,9 @@ int main(int argc, char** argv) {
         std::cout << "[RX] Inference response received\n"
                   << response << "\n[PASS] Remote inference completed\n";
         return 0;
-    } catch (const std::exception& error) {
+    }
+    catch (const std::exception &error)
+    {
         std::cerr << "[ERROR] " << error.what() << '\n';
         return 1;
     }

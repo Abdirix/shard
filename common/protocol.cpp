@@ -9,60 +9,79 @@
 #include <unistd.h>
 #include <utility>
 
-namespace shard {
-namespace {
+namespace shard
+{
+namespace
+{
 
-[[noreturn]] void throw_io_error(std::string_view operation) {
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+[[noreturn]] void throw_io_error(std::string_view operation)
+{
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+    {
         throw ProtocolError(std::string(operation) + " timed out");
     }
     throw ProtocolError(std::string(operation) + " failed: " + std::strerror(errno));
 }
 
-bool is_known_type(std::uint8_t value) {
+bool is_known_type(std::uint8_t value)
+{
     return value == static_cast<std::uint8_t>(MessageType::InferRequest) ||
            value == static_cast<std::uint8_t>(MessageType::InferResponse) ||
            value == static_cast<std::uint8_t>(MessageType::Error);
 }
 
-}  // namespace
+} // namespace
 
-bool is_valid_utf8(std::string_view text) {
-    const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+bool is_valid_utf8(std::string_view text)
+{
+    const auto *bytes = reinterpret_cast<const unsigned char *>(text.data());
     std::size_t index = 0;
-    while (index < text.size()) {
+    while (index < text.size())
+    {
         const unsigned char first = bytes[index];
         std::size_t count = 0;
         std::uint32_t code_point = 0;
-        if (first <= 0x7F) {
+        if (first <= 0x7F)
+        {
             ++index;
             continue;
         }
-        if ((first & 0xE0U) == 0xC0U) {
+        if ((first & 0xE0U) == 0xC0U)
+        {
             count = 2;
             code_point = first & 0x1FU;
-        } else if ((first & 0xF0U) == 0xE0U) {
+        }
+        else if ((first & 0xF0U) == 0xE0U)
+        {
             count = 3;
             code_point = first & 0x0FU;
-        } else if ((first & 0xF8U) == 0xF0U) {
+        }
+        else if ((first & 0xF8U) == 0xF0U)
+        {
             count = 4;
             code_point = first & 0x07U;
-        } else {
+        }
+        else
+        {
             return false;
         }
-        if (index + count > text.size()) {
+        if (index + count > text.size())
+        {
             return false;
         }
-        for (std::size_t offset = 1; offset < count; ++offset) {
+        for (std::size_t offset = 1; offset < count; ++offset)
+        {
             const unsigned char next = bytes[index + offset];
-            if ((next & 0xC0U) != 0x80U) {
+            if ((next & 0xC0U) != 0x80U)
+            {
                 return false;
             }
             code_point = (code_point << 6U) | (next & 0x3FU);
         }
         const std::uint32_t minimum = count == 2 ? 0x80U : count == 3 ? 0x800U : 0x10000U;
         if (code_point < minimum || code_point > 0x10FFFFU ||
-            (code_point >= 0xD800U && code_point <= 0xDFFFU)) {
+            (code_point >= 0xD800U && code_point <= 0xDFFFU))
+        {
             return false;
         }
         index += count;
@@ -70,17 +89,22 @@ bool is_valid_utf8(std::string_view text) {
     return true;
 }
 
-Message make_infer_request(std::string_view prompt, std::uint32_t max_tokens) {
-    if (prompt.empty()) {
+Message make_infer_request(std::string_view prompt, std::uint32_t max_tokens)
+{
+    if (prompt.empty())
+    {
         throw ProtocolError("prompt must not be empty");
     }
-    if (!is_valid_utf8(prompt)) {
+    if (!is_valid_utf8(prompt))
+    {
         throw ProtocolError("prompt is not valid UTF-8");
     }
-    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens) {
+    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens)
+    {
         throw ProtocolError("max_tokens must be between 1 and 256");
     }
-    if (prompt.size() > kMaxPayloadSize - sizeof(std::uint32_t)) {
+    if (prompt.size() > kMaxPayloadSize - sizeof(std::uint32_t))
+    {
         throw ProtocolError("inference request exceeds the 1 MiB payload limit");
     }
 
@@ -92,106 +116,134 @@ Message make_infer_request(std::string_view prompt, std::uint32_t max_tokens) {
     return message;
 }
 
-InferRequest parse_infer_request(const Message& message) {
-    if (message.type != MessageType::InferRequest) {
+InferRequest parse_infer_request(const Message &message)
+{
+    if (message.type != MessageType::InferRequest)
+    {
         throw ProtocolError("expected an INFER_REQUEST message");
     }
-    if (message.payload.size() <= sizeof(std::uint32_t)) {
+    if (message.payload.size() <= sizeof(std::uint32_t))
+    {
         throw ProtocolError("INFER_REQUEST must contain max_tokens and a prompt");
     }
     std::uint32_t network_tokens = 0;
     std::memcpy(&network_tokens, message.payload.data(), sizeof(network_tokens));
     const std::uint32_t max_tokens = ntohl(network_tokens);
-    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens) {
+    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens)
+    {
         throw ProtocolError("max_tokens must be between 1 and 256");
     }
     std::string prompt(message.payload.begin() + sizeof(network_tokens), message.payload.end());
-    if (!is_valid_utf8(prompt)) {
+    if (!is_valid_utf8(prompt))
+    {
         throw ProtocolError("prompt is not valid UTF-8");
     }
     return {max_tokens, std::move(prompt)};
 }
 
-Message make_text_message(MessageType type, std::string_view text) {
-    if (type != MessageType::InferResponse && type != MessageType::Error) {
+Message make_text_message(MessageType type, std::string_view text)
+{
+    if (type != MessageType::InferResponse && type != MessageType::Error)
+    {
         throw ProtocolError("text messages must be INFER_RESPONSE or ERROR");
     }
-    if (text.size() > kMaxPayloadSize) {
+    if (text.size() > kMaxPayloadSize)
+    {
         throw ProtocolError("text response exceeds the 1 MiB payload limit");
     }
-    if (!is_valid_utf8(text)) {
+    if (!is_valid_utf8(text))
+    {
         throw ProtocolError("text response is not valid UTF-8");
     }
     return {type, std::vector<std::uint8_t>(text.begin(), text.end())};
 }
 
-std::string parse_text_message(const Message& message) {
-    if (message.type != MessageType::InferResponse && message.type != MessageType::Error) {
+std::string parse_text_message(const Message &message)
+{
+    if (message.type != MessageType::InferResponse && message.type != MessageType::Error)
+    {
         throw ProtocolError("expected an INFER_RESPONSE or ERROR message");
     }
     std::string text(message.payload.begin(), message.payload.end());
-    if (!is_valid_utf8(text)) {
+    if (!is_valid_utf8(text))
+    {
         throw ProtocolError("received text is not valid UTF-8");
     }
     return text;
 }
 
-void set_socket_timeouts(int fd, int timeout_seconds) {
-    if (timeout_seconds <= 0) {
+void set_socket_timeouts(int fd, int timeout_seconds)
+{
+    if (timeout_seconds <= 0)
+    {
         throw ProtocolError("timeout must be a positive number of seconds");
     }
     const timeval timeout{timeout_seconds, 0};
     if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
+    {
         throw_io_error("setting socket timeout");
     }
 }
 
-void write_all(int fd, const void* data, std::size_t size) {
-    const auto* bytes = static_cast<const std::uint8_t*>(data);
+void write_all(int fd, const void *data, std::size_t size)
+{
+    const auto *bytes = static_cast<const std::uint8_t *>(data);
     std::size_t written = 0;
-    while (written < size) {
+    while (written < size)
+    {
         const ssize_t result = ::send(fd, bytes + written, size - written, MSG_NOSIGNAL);
-        if (result > 0) {
+        if (result > 0)
+        {
             written += static_cast<std::size_t>(result);
             continue;
         }
-        if (result < 0 && errno == EINTR) {
+        if (result < 0 && errno == EINTR)
+        {
             continue;
         }
-        if (result == 0) {
+        if (result == 0)
+        {
             throw ProtocolError("connection closed while writing a message");
         }
         throw_io_error("socket write");
     }
 }
 
-void read_exact(int fd, void* data, std::size_t size) {
-    auto* bytes = static_cast<std::uint8_t*>(data);
+void read_exact(int fd, void *data, std::size_t size)
+{
+    auto *bytes = static_cast<std::uint8_t *>(data);
     std::size_t received = 0;
-    while (received < size) {
+    while (received < size)
+    {
         const ssize_t result = ::recv(fd, bytes + received, size - received, 0);
-        if (result > 0) {
+        if (result > 0)
+        {
             received += static_cast<std::size_t>(result);
             continue;
         }
-        if (result < 0 && errno == EINTR) {
+        if (result < 0 && errno == EINTR)
+        {
             continue;
         }
-        if (result == 0) {
+        if (result == 0)
+        {
             throw ProtocolError("connection closed before a complete message was received");
         }
         throw_io_error("socket read");
     }
 }
 
-void send_message(int fd, const Message& message) {
+void send_message(int fd, const Message &message)
+{
     if (message.payload.size() > kMaxPayloadSize ||
-        message.payload.size() > std::numeric_limits<std::uint32_t>::max()) {
+        message.payload.size() > std::numeric_limits<std::uint32_t>::max())
+    {
         throw ProtocolError("message exceeds the 1 MiB payload limit");
     }
     const auto raw_type = static_cast<std::uint8_t>(message.type);
-    if (!is_known_type(raw_type)) {
+    if (!is_known_type(raw_type))
+    {
         throw ProtocolError("cannot send an unknown message type");
     }
     const std::uint32_t network_size = htonl(static_cast<std::uint32_t>(message.payload.size()));
@@ -199,29 +251,34 @@ void send_message(int fd, const Message& message) {
     header[0] = raw_type;
     std::memcpy(header + 1, &network_size, sizeof(network_size));
     write_all(fd, header, sizeof(header));
-    if (!message.payload.empty()) {
+    if (!message.payload.empty())
+    {
         write_all(fd, message.payload.data(), message.payload.size());
     }
 }
 
-Message receive_message(int fd) {
+Message receive_message(int fd)
+{
     std::uint8_t header[kHeaderSize]{};
     read_exact(fd, header, sizeof(header));
-    if (!is_known_type(header[0])) {
+    if (!is_known_type(header[0]))
+    {
         throw ProtocolError("received an unknown message type");
     }
     std::uint32_t network_size = 0;
     std::memcpy(&network_size, header + 1, sizeof(network_size));
     const std::uint32_t payload_size = ntohl(network_size);
-    if (payload_size > kMaxPayloadSize) {
+    if (payload_size > kMaxPayloadSize)
+    {
         throw ProtocolError("received message exceeds the 1 MiB payload limit");
     }
     Message message{static_cast<MessageType>(header[0]), {}};
     message.payload.resize(payload_size);
-    if (payload_size != 0) {
+    if (payload_size != 0)
+    {
         read_exact(fd, message.payload.data(), message.payload.size());
     }
     return message;
 }
 
-}  // namespace shard
+} // namespace shard
