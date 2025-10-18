@@ -62,4 +62,6 @@ if(SHARD_BUILD_TESTS)
     target_link_libraries(network-tests PRIVATE shard_common)
     target_compile_options(network-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME network COMMAND network-tests)
+
+    set_tests_properties(protocol network PROPERTIES TIMEOUT 10)
 endif()

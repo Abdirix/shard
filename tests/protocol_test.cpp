@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -94,6 +95,45 @@ void test_fragmented_read()
     CHECK(decoded.max_tokens == 8);
 }
 
+void test_large_message_write_loop()
+{
+    SocketPair sockets;
+    const int send_buffer_size = 1024;
+    if (::setsockopt(
+            sockets.value[0], SOL_SOCKET, SO_SNDBUF, &send_buffer_size, sizeof(send_buffer_size)) !=
+        0)
+    {
+        throw std::runtime_error("setsockopt(SO_SNDBUF) failed");
+    }
+
+    const std::string text(shard::kMaxPayloadSize, 'x');
+    const auto response = shard::make_text_message(shard::MessageType::InferResponse, text);
+    std::exception_ptr sender_error;
+    std::thread sender(
+        [&]
+        {
+            try
+            {
+                shard::send_message(sockets.value[0], response);
+            }
+            catch (...)
+            {
+                sender_error = std::current_exception();
+            }
+        });
+
+    const auto received = shard::receive_message(sockets.value[1]);
+    sender.join();
+    if (sender_error)
+    {
+        std::rethrow_exception(sender_error);
+    }
+    CHECK(received.type == shard::MessageType::InferResponse);
+    CHECK(received.payload.size() == shard::kMaxPayloadSize);
+    CHECK(received.payload.front() == static_cast<std::uint8_t>('x'));
+    CHECK(received.payload.back() == static_cast<std::uint8_t>('x'));
+}
+
 void test_validation()
 {
     expect_error([] { (void)shard::make_infer_request("", 1); }, "empty");
@@ -139,6 +179,17 @@ void test_bad_type_and_disconnect()
     shard::write_all(partial.value[0], &byte, 1);
     ::shutdown(partial.value[0], SHUT_WR);
     expect_error([&] { (void)shard::receive_message(partial.value[1]); }, "closed");
+
+    SocketPair partial_body;
+    std::uint8_t header[shard::kHeaderSize]{};
+    header[0] = static_cast<std::uint8_t>(shard::MessageType::InferResponse);
+    const std::uint32_t body_size = htonl(8);
+    std::memcpy(header + 1, &body_size, sizeof(body_size));
+    shard::write_all(partial_body.value[0], header, sizeof(header));
+    const std::uint8_t body[3] = {'b', 'a', 'd'};
+    shard::write_all(partial_body.value[0], body, sizeof(body));
+    ::shutdown(partial_body.value[0], SHUT_WR);
+    expect_error([&] { (void)shard::receive_message(partial_body.value[1]); }, "closed");
 }
 
 void test_read_timeout()
@@ -154,6 +205,7 @@ int main()
 {
     test_request_round_trip();
     test_fragmented_read();
+    test_large_message_write_loop();
     test_validation();
     test_oversize_rejected_before_body();
     test_bad_type_and_disconnect();
