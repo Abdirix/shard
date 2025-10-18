@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.20)
+project(shard VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(SHARD_BUILD_WORKER "Build the llama.cpp-backed inference worker" ON)
+option(SHARD_BUILD_TESTS "Build Shard tests" ON)
+
+find_package(Threads REQUIRED)
+
+add_library(shard_common
+    common/protocol.cpp
+    common/network.cpp
+)
+target_include_directories(shard_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(shard_common PUBLIC Threads::Threads)
+target_compile_options(shard_common PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(shard-coordinator coordinator/main.cpp)
+target_link_libraries(shard-coordinator PRIVATE shard_common)
+target_compile_options(shard-coordinator PRIVATE -Wall -Wextra -Wpedantic)
+
+if(SHARD_BUILD_WORKER)
+    set(LLAMA_CPP_SOURCE "$ENV{LLAMA_CPP_SOURCE}" CACHE PATH
+        "Path to the pinned llama.cpp source tree")
+    if(NOT LLAMA_CPP_SOURCE OR NOT EXISTS "${LLAMA_CPP_SOURCE}/CMakeLists.txt")
+        message(FATAL_ERROR
+            "llama.cpp source not found. Enter `nix develop` or pass "
+            "-DLLAMA_CPP_SOURCE=/path/to/llama.cpp. For protocol-only builds, "
+            "pass -DSHARD_BUILD_WORKER=OFF.")
+    endif()
+
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
+    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${LLAMA_CPP_SOURCE}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
+
+    add_executable(shard-worker
+        worker/main.cpp
+        worker/inference.cpp
+    )
+    target_link_libraries(shard-worker PRIVATE shard_common llama)
+    target_compile_options(shard-worker PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(SHARD_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(protocol-tests tests/protocol_test.cpp)
+    target_link_libraries(protocol-tests PRIVATE shard_common)
+    target_compile_options(protocol-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME protocol COMMAND protocol-tests)
+
+    add_executable(network-tests tests/network_test.cpp)
+    target_link_libraries(network-tests PRIVATE shard_common)
+    target_compile_options(network-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME network COMMAND network-tests)
+endif()

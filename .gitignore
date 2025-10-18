@@ -1,0 +1,7 @@
+/build*/
+/.cache/
+*.gguf
+*.ggml
+models/
+.env
+compile_commands.json
