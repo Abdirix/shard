@@ -1,42 +1,22 @@
 # Shard
 
-Shard is a C++20 remote LLM inference runtime. Its V0 MVP runs a coordinator
-and a llama.cpp-backed worker as separate local processes: the coordinator
-sends a prompt over TCP, the worker generates text with a local GGUF model,
-and the complete response comes back over the same connection.
+Shard is a C++20 distributed inference runtime built around llama.cpp. The goal
+is to let a coordinator send inference work to independent workers through a
+small, explicit protocol that can later scale beyond one machine.
 
-## MVP capabilities
+V0 proves that boundary locally: a coordinator sends a prompt over TCP, a
+worker runs a GGUF model, and the generated text is returned as one response.
 
-- Real CPU inference through a pinned llama.cpp revision
-- A worker bound only to `127.0.0.1`, processing one request at a time
-- Explicit binary framing with network-byte-order integers
-- Correct partial read/write, disconnect, timeout, and malformed-message handling
-- A 1 MiB message limit, a 256-token generation cap, and context-capacity checks
-- Model-independent protocol and localhost integration tests
+## What the MVP does
 
-V0 deliberately excludes streaming, authentication, multiple workers, GPUs,
-HTTP, model partitioning, and automatic model downloads.
-
-## Validation status
-
-The worker compiles and links against the exact llama.cpp revision pinned by
-the flake. Release and sanitizer test suites cover framing, validation,
-timeouts, disconnects, and coordinator-to-mock-worker TCP communication. This
-release environment did not contain a GGUF model, so model-dependent token
-generation, latency, and memory use have not yet been measured. Model weights
-are intentionally never downloaded by the build or stored in this repository.
-
-## Protocol
-
-Every message starts with a one-byte type and a four-byte payload length. An
-`INFER_REQUEST` (`0x01`) payload is a four-byte maximum token count followed by
-the UTF-8 prompt. `INFER_RESPONSE` (`0x02`) and `ERROR` (`0xFF`) contain UTF-8
-text. All multi-byte integers use network byte order.
+- Loads a GGUF model once through a pinned llama.cpp revision
+- Runs the coordinator and worker as separate processes
+- Binds the worker to `127.0.0.1` and handles one request at a time
+- Handles partial I/O, timeouts, disconnects, and malformed messages
+- Limits messages to 1 MiB and generation to 256 tokens
+- Tests the protocol and coordinator-to-mock-worker TCP path
 
 ## Build and test
-
-The flake pins llama.cpp and exports its immutable source path as
-`LLAMA_CPP_SOURCE`; CMake never downloads a second copy.
 
 ```bash
 nix develop path:.
@@ -45,57 +25,37 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-For protocol-only development without llama.cpp:
-
-```bash
-cmake -S . -B build -DSHARD_BUILD_WORKER=OFF
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
+For a protocol-only build, add `-DSHARD_BUILD_WORKER=OFF` to the CMake command.
+The flake provides the pinned llama.cpp source; the build never downloads model
+weights.
 
 ## Run
 
-Model files are supplied by the operator and must remain outside this
-repository. A small quantized GGUF model is appropriate for initial CPU tests.
-
-Terminal 1:
+Start a worker with a local GGUF model:
 
 ```bash
-./build/shard-worker \
-  --model /absolute/path/to/model.gguf \
-  --port 9000 \
-  --context 2048 \
-  --timeout 300
+./build/shard-worker --model /path/to/model.gguf --port 9000
 ```
 
-Terminal 2:
+Send it a prompt:
 
 ```bash
 ./build/shard-coordinator \
   --worker 127.0.0.1:9000 \
   --prompt "What is Linux?" \
-  --max-tokens 64 \
-  --timeout 300
+  --max-tokens 64
 ```
 
-The worker loads the model exactly once at startup. Each accepted connection
-carries one request and one response. Inference is deliberately serialized.
+Messages use a 1-byte type and 4-byte network-order payload length. Inference
+requests contain a token limit followed by a UTF-8 prompt; responses contain
+UTF-8 text or an explicit error.
 
-## Repository layout
+## Project status
 
-```text
-common/       Framing, validation, socket I/O, and localhost client
-coordinator/  User-facing request CLI
-worker/       Sequential TCP server and llama.cpp inference engine
-tests/        Protocol unit tests and mock-worker TCP integration tests
-```
+The worker compiles and links against the pinned llama.cpp API, and the release
+and sanitizer test suites pass. No GGUF model was available in the release
+environment, so real token generation, latency, and memory use are not yet
+measured.
 
-## Roadmap
-
-The next useful step is V1 worker registration and scheduling. Authentication,
-remote binding, and transport security must be designed before exposing Shard
-beyond localhost.
-
-## License
-
-MIT. llama.cpp remains under its own upstream license.
+Next steps are a real-model benchmark, worker registration, scheduling, and a
+secure transport before allowing remote connections.
