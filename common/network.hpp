@@ -7,6 +7,8 @@
 namespace shard
 {
 
+class ByteStream;
+
 struct Endpoint
 {
     std::string host;
@@ -47,6 +49,8 @@ private:
 [[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds);
 [[nodiscard]] UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog = 8);
 [[nodiscard]] std::uint16_t listener_port(int fd);
+[[nodiscard]] std::string
+infer_remote(ByteStream &stream, std::string_view prompt, std::uint32_t max_tokens);
 [[nodiscard]] std::string infer_remote(const Endpoint &endpoint,
                                        std::string_view prompt,
                                        std::uint32_t max_tokens,

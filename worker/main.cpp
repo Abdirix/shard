@@ -1,5 +1,6 @@
 #include "common/network.hpp"
 #include "common/protocol.hpp"
+#include "common/tls.hpp"
 #include "worker/inference.hpp"
 
 #include <algorithm>
@@ -33,6 +34,7 @@ struct Options
 {
     std::string model_path;
     shard::Endpoint listen{"127.0.0.1", 9000};
+    shard::TlsCredentials tls;
     std::uint32_t context_size = 2048;
     int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
     int timeout_seconds = 300;
@@ -63,7 +65,7 @@ unsigned long parse_number(std::string_view text, std::string_view name)
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
         << " --model FILE.gguf [--listen HOST:PORT] [--context TOKENS] [--threads N]"
-           " [--timeout SECONDS] [--once]\n";
+           " [--timeout SECONDS] [--once] --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
 
@@ -122,6 +124,18 @@ Options parse_options(int argc, char **argv)
             }
             options.timeout_seconds = static_cast<int>(parsed);
         }
+        else if (argument == "--cert")
+        {
+            options.tls.certificate = value;
+        }
+        else if (argument == "--key")
+        {
+            options.tls.private_key = value;
+        }
+        else if (argument == "--ca")
+        {
+            options.tls.certificate_authority = value;
+        }
         else
         {
             throw std::invalid_argument("unknown option: " + std::string(argument));
@@ -131,10 +145,15 @@ Options parse_options(int argc, char **argv)
     {
         throw std::invalid_argument("--model is required");
     }
+    if (options.tls.certificate.empty() || options.tls.private_key.empty() ||
+        options.tls.certificate_authority.empty())
+    {
+        throw std::invalid_argument("--cert, --key, and --ca are required");
+    }
     return options;
 }
 
-void send_error(int fd, std::string message) noexcept
+void send_error(shard::ByteStream &stream, std::string message) noexcept
 {
     try
     {
@@ -142,27 +161,26 @@ void send_error(int fd, std::string message) noexcept
         {
             message.resize(shard::kMaxPayloadSize);
         }
-        shard::send_message(fd, shard::make_text_message(shard::MessageType::Error, message));
+        shard::send_message(stream, shard::make_text_message(shard::MessageType::Error, message));
     }
     catch (...)
     {
     }
 }
 
-void serve_connection(int fd, shard::InferenceEngine &engine, int timeout_seconds)
+void serve_connection(shard::ByteStream &stream, shard::InferenceEngine &engine)
 {
-    shard::set_socket_timeouts(fd, timeout_seconds);
     try
     {
-        const shard::Message message = shard::receive_message(fd);
+        const shard::Message message = shard::receive_message(stream);
         const shard::InferRequest request = shard::parse_infer_request(message);
         const std::string output = engine.generate(request.prompt, request.max_tokens);
-        shard::send_message(fd,
+        shard::send_message(stream,
                             shard::make_text_message(shard::MessageType::InferResponse, output));
     }
     catch (const std::exception &error)
     {
-        send_error(fd, error.what());
+        send_error(stream, error.what());
         throw;
     }
 }
@@ -177,6 +195,7 @@ int main(int argc, char **argv)
         std::cout << "[INFO] Loading model " << options.model_path << '\n';
         shard::InferenceEngine engine(options.model_path, options.context_size, options.threads);
         std::cout << "[INFO] Model loaded (context " << engine.context_size() << ")\n";
+        shard::TlsContext tls(shard::TlsRole::Server, options.tls);
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
         std::cout << "[INFO] Listening on " << shard::format_endpoint(options.listen) << '\n';
 
@@ -204,7 +223,9 @@ int main(int argc, char **argv)
             }
             try
             {
-                serve_connection(client.get(), engine, options.timeout_seconds);
+                shard::set_socket_timeouts(client.get(), options.timeout_seconds);
+                shard::TlsStream stream = tls.accept(client.get());
+                serve_connection(stream, engine);
                 std::cout << "[INFO] Inference request completed\n";
             }
             catch (const std::exception &error)

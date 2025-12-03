@@ -26,6 +26,7 @@
           pkg-config
           gcc
           gdb
+          openssl
         ];
 
         LLAMA_CPP_SOURCE = llama-cpp;

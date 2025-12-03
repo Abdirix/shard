@@ -9,13 +9,15 @@ option(SHARD_BUILD_WORKER "Build the llama.cpp-backed inference worker" ON)
 option(SHARD_BUILD_TESTS "Build Shard tests" ON)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 add_library(shard_common
     common/protocol.cpp
     common/network.cpp
+    common/tls.cpp
 )
 target_include_directories(shard_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(shard_common PUBLIC Threads::Threads)
+target_link_libraries(shard_common PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 target_compile_options(shard_common PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(shard-coordinator coordinator/main.cpp)
@@ -63,5 +65,15 @@ if(SHARD_BUILD_TESTS)
     target_compile_options(network-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME network COMMAND network-tests)
 
-    set_tests_properties(protocol network PROPERTIES TIMEOUT 10)
+    add_executable(tls-tests tests/tls_test.cpp)
+    target_link_libraries(tls-tests PRIVATE shard_common)
+    target_compile_options(tls-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME tls-certificates
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate-dev-certs.sh
+            ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
+    set_tests_properties(tls-certificates PROPERTIES FIXTURES_SETUP tls_certificates)
+    add_test(NAME tls COMMAND tls-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
+    set_tests_properties(tls PROPERTIES FIXTURES_REQUIRED tls_certificates)
+
+    set_tests_properties(protocol network tls-certificates tls PROPERTIES TIMEOUT 10)
 endif()

@@ -200,8 +200,14 @@ std::string infer_remote(const Endpoint &endpoint,
                          int timeout_seconds)
 {
     UniqueFd socket = connect_tcp(endpoint, timeout_seconds);
-    send_message(socket.get(), make_infer_request(prompt, max_tokens));
-    const Message response = receive_message(socket.get());
+    SocketStream stream(socket.get());
+    return infer_remote(stream, prompt, max_tokens);
+}
+
+std::string infer_remote(ByteStream &stream, std::string_view prompt, std::uint32_t max_tokens)
+{
+    send_message(stream, make_infer_request(prompt, max_tokens));
+    const Message response = receive_message(stream);
     if (response.type == MessageType::Error)
     {
         throw std::runtime_error("worker error: " + parse_text_message(response));
