@@ -156,6 +156,22 @@ void test_validation()
     expect_error([&] { (void)shard::parse_text_message(invalid_text); }, "UTF-8");
 }
 
+void test_registration_messages()
+{
+    const shard::Message registration = shard::make_worker_registration(9123);
+    CHECK(registration.type == shard::MessageType::RegisterWorker);
+    CHECK(shard::parse_worker_registration(registration) == 9123);
+    expect_error([] { (void)shard::make_worker_registration(0); }, "between");
+    shard::Message invalid_registration{shard::MessageType::RegisterWorker, {0}};
+    expect_error([&] { (void)shard::parse_worker_registration(invalid_registration); },
+                 "callback port");
+
+    const shard::Message ack = shard::make_registration_ack();
+    shard::parse_registration_ack(ack);
+    shard::Message invalid_ack{shard::MessageType::RegisterAck, {1}};
+    expect_error([&] { shard::parse_registration_ack(invalid_ack); }, "REGISTER_ACK");
+}
+
 void test_oversize_rejected_before_body()
 {
     SocketPair sockets;
@@ -207,6 +223,7 @@ int main()
     test_fragmented_read();
     test_large_message_write_loop();
     test_validation();
+    test_registration_messages();
     test_oversize_rejected_before_body();
     test_bad_type_and_disconnect();
     test_read_timeout();

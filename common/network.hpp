@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -13,6 +14,12 @@ struct Endpoint
 {
     std::string host;
     std::uint16_t port;
+};
+
+class RemoteWorkerError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
 };
 
 class UniqueFd
@@ -49,6 +56,7 @@ private:
 [[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds);
 [[nodiscard]] UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog = 8);
 [[nodiscard]] std::uint16_t listener_port(int fd);
+[[nodiscard]] std::string peer_host(int fd);
 [[nodiscard]] std::string
 infer_remote(ByteStream &stream, std::string_view prompt, std::uint32_t max_tokens);
 [[nodiscard]] std::string infer_remote(const Endpoint &endpoint,

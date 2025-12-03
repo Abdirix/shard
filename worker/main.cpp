@@ -4,6 +4,7 @@
 #include "worker/inference.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -12,7 +13,6 @@
 #include <exception>
 #include <iostream>
 #include <limits>
-#include <netinet/in.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,7 +33,8 @@ void handle_signal(int)
 struct Options
 {
     std::string model_path;
-    shard::Endpoint listen{"127.0.0.1", 9000};
+    shard::Endpoint listen{"0.0.0.0", 9001};
+    shard::Endpoint coordinator{"", 0};
     shard::TlsCredentials tls;
     std::uint32_t context_size = 2048;
     int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
@@ -64,7 +65,8 @@ unsigned long parse_number(std::string_view text, std::string_view name)
 {
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
-        << " --model FILE.gguf [--listen HOST:PORT] [--context TOKENS] [--threads N]"
+        << " --model FILE.gguf --coordinator HOST:PORT [--listen HOST:PORT]"
+           " [--context TOKENS] [--threads N]"
            " [--timeout SECONDS] [--once] --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
@@ -96,6 +98,10 @@ Options parse_options(int argc, char **argv)
         else if (argument == "--listen")
         {
             options.listen = shard::parse_endpoint(value);
+        }
+        else if (argument == "--coordinator")
+        {
+            options.coordinator = shard::parse_endpoint(value);
         }
         else if (argument == "--context")
         {
@@ -145,6 +151,10 @@ Options parse_options(int argc, char **argv)
     {
         throw std::invalid_argument("--model is required");
     }
+    if (options.coordinator.host.empty())
+    {
+        throw std::invalid_argument("--coordinator is required");
+    }
     if (options.tls.certificate.empty() || options.tls.private_key.empty() ||
         options.tls.certificate_authority.empty())
     {
@@ -185,6 +195,41 @@ void serve_connection(shard::ByteStream &stream, shard::InferenceEngine &engine)
     }
 }
 
+bool register_with_coordinator(const Options &options,
+                               std::uint16_t callback_port,
+                               const shard::TlsContext &tls)
+{
+    while (!stop_requested)
+    {
+        try
+        {
+            shard::UniqueFd socket =
+                shard::connect_tcp(options.coordinator, options.timeout_seconds);
+            shard::TlsStream stream = tls.connect(socket.get(), "shard-coordinator");
+            shard::send_message(stream, shard::make_worker_registration(callback_port));
+            const shard::Message response = shard::receive_message(stream);
+            if (response.type == shard::MessageType::Error)
+            {
+                throw std::runtime_error(shard::parse_text_message(response));
+            }
+            shard::parse_registration_ack(response);
+            std::cout << "[INFO] Registered with " << shard::format_endpoint(options.coordinator)
+                      << '\n';
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[WARN] Registration failed: " << error.what()
+                      << "; retrying in 5 seconds\n";
+            for (int second = 0; second < 5 && !stop_requested; ++second)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -192,12 +237,6 @@ int main(int argc, char **argv)
     try
     {
         const Options options = parse_options(argc, argv);
-        std::cout << "[INFO] Loading model " << options.model_path << '\n';
-        shard::InferenceEngine engine(options.model_path, options.context_size, options.threads);
-        std::cout << "[INFO] Model loaded (context " << engine.context_size() << ")\n";
-        shard::TlsContext tls(shard::TlsRole::Server, options.tls);
-        shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
-        std::cout << "[INFO] Listening on " << shard::format_endpoint(options.listen) << '\n';
 
         struct sigaction action{};
         action.sa_handler = handle_signal;
@@ -206,12 +245,22 @@ int main(int argc, char **argv)
         sigaction(SIGINT, &action, nullptr);
         sigaction(SIGTERM, &action, nullptr);
 
+        std::cout << "[INFO] Loading model " << options.model_path << '\n';
+        shard::InferenceEngine engine(options.model_path, options.context_size, options.threads);
+        std::cout << "[INFO] Model loaded (context " << engine.context_size() << ")\n";
+        shard::TlsContext callback_tls(shard::TlsRole::Server, options.tls);
+        shard::TlsContext registration_tls(shard::TlsRole::Client, options.tls);
+        shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
+        std::cout << "[INFO] Listening on " << shard::format_endpoint(options.listen) << '\n';
+        if (!register_with_coordinator(
+                options, shard::listener_port(listener.get()), registration_tls))
+        {
+            return 0;
+        }
+
         do
         {
-            sockaddr_in peer{};
-            socklen_t peer_length = sizeof(peer);
-            shard::UniqueFd client(
-                ::accept(listener.get(), reinterpret_cast<sockaddr *>(&peer), &peer_length));
+            shard::UniqueFd client(::accept(listener.get(), nullptr, nullptr));
             if (!client)
             {
                 if (errno == EINTR && stop_requested)
@@ -224,7 +273,8 @@ int main(int argc, char **argv)
             try
             {
                 shard::set_socket_timeouts(client.get(), options.timeout_seconds);
-                shard::TlsStream stream = tls.accept(client.get());
+                shard::TlsStream stream = callback_tls.accept(client.get());
+                stream.verify_peer_identity("shard-coordinator");
                 serve_connection(stream, engine);
                 std::cout << "[INFO] Inference request completed\n";
             }

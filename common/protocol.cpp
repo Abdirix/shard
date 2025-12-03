@@ -27,6 +27,8 @@ bool is_known_type(std::uint8_t value)
 {
     return value == static_cast<std::uint8_t>(MessageType::InferRequest) ||
            value == static_cast<std::uint8_t>(MessageType::InferResponse) ||
+           value == static_cast<std::uint8_t>(MessageType::RegisterWorker) ||
+           value == static_cast<std::uint8_t>(MessageType::RegisterAck) ||
            value == static_cast<std::uint8_t>(MessageType::Error);
 }
 
@@ -170,6 +172,52 @@ std::string parse_text_message(const Message &message)
         throw ProtocolError("received text is not valid UTF-8");
     }
     return text;
+}
+
+Message make_worker_registration(std::uint16_t callback_port)
+{
+    if (callback_port == 0)
+    {
+        throw ProtocolError("worker callback port must be between 1 and 65535");
+    }
+    const std::uint16_t network_port = htons(callback_port);
+    Message message{MessageType::RegisterWorker, {}};
+    message.payload.resize(sizeof(network_port));
+    std::memcpy(message.payload.data(), &network_port, sizeof(network_port));
+    return message;
+}
+
+std::uint16_t parse_worker_registration(const Message &message)
+{
+    if (message.type != MessageType::RegisterWorker)
+    {
+        throw ProtocolError("expected a REGISTER_WORKER message");
+    }
+    if (message.payload.size() != sizeof(std::uint16_t))
+    {
+        throw ProtocolError("REGISTER_WORKER must contain one callback port");
+    }
+    std::uint16_t network_port = 0;
+    std::memcpy(&network_port, message.payload.data(), sizeof(network_port));
+    const std::uint16_t callback_port = ntohs(network_port);
+    if (callback_port == 0)
+    {
+        throw ProtocolError("worker callback port must be between 1 and 65535");
+    }
+    return callback_port;
+}
+
+Message make_registration_ack()
+{
+    return {MessageType::RegisterAck, {}};
+}
+
+void parse_registration_ack(const Message &message)
+{
+    if (message.type != MessageType::RegisterAck || !message.payload.empty())
+    {
+        throw ProtocolError("expected an empty REGISTER_ACK message");
+    }
 }
 
 void set_socket_timeouts(int fd, int timeout_seconds)

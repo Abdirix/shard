@@ -21,7 +21,14 @@ target_link_libraries(shard_common PUBLIC Threads::Threads OpenSSL::SSL OpenSSL:
 target_compile_options(shard_common PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(shard-coordinator coordinator/main.cpp)
-target_link_libraries(shard-coordinator PRIVATE shard_common)
+add_library(shard_coordinator
+    coordinator/registry.cpp
+    coordinator/registration.cpp
+)
+target_include_directories(shard_coordinator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(shard_coordinator PUBLIC shard_common)
+target_compile_options(shard_coordinator PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(shard-coordinator PRIVATE shard_coordinator)
 target_compile_options(shard-coordinator PRIVATE -Wall -Wextra -Wpedantic)
 
 if(SHARD_BUILD_WORKER)
@@ -65,6 +72,11 @@ if(SHARD_BUILD_TESTS)
     target_compile_options(network-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME network COMMAND network-tests)
 
+    add_executable(registry-tests tests/registry_test.cpp)
+    target_link_libraries(registry-tests PRIVATE shard_coordinator)
+    target_compile_options(registry-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME registry COMMAND registry-tests)
+
     add_executable(tls-tests tests/tls_test.cpp)
     target_link_libraries(tls-tests PRIVATE shard_common)
     target_compile_options(tls-tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -75,5 +87,13 @@ if(SHARD_BUILD_TESTS)
     add_test(NAME tls COMMAND tls-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
     set_tests_properties(tls PROPERTIES FIXTURES_REQUIRED tls_certificates)
 
-    set_tests_properties(protocol network tls-certificates tls PROPERTIES TIMEOUT 10)
+    add_executable(registration-tests tests/registration_test.cpp)
+    target_link_libraries(registration-tests PRIVATE shard_coordinator)
+    target_compile_options(registration-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME registration
+        COMMAND registration-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
+    set_tests_properties(registration PROPERTIES FIXTURES_REQUIRED tls_certificates)
+
+    set_tests_properties(protocol network registry tls-certificates tls registration
+        PROPERTIES TIMEOUT 10)
 endif()

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
@@ -194,6 +195,30 @@ std::uint16_t listener_port(int fd)
     throw std::runtime_error("listener does not use an IP socket");
 }
 
+std::string peer_host(int fd)
+{
+    sockaddr_storage address{};
+    socklen_t length = sizeof(address);
+    if (::getpeername(fd, reinterpret_cast<sockaddr *>(&address), &length) < 0)
+    {
+        throw std::runtime_error(std::string("getpeername failed: ") + std::strerror(errno));
+    }
+    std::array<char, NI_MAXHOST> host{};
+    const int result = ::getnameinfo(reinterpret_cast<const sockaddr *>(&address),
+                                     length,
+                                     host.data(),
+                                     host.size(),
+                                     nullptr,
+                                     0,
+                                     NI_NUMERICHOST);
+    if (result != 0)
+    {
+        throw std::runtime_error(std::string("could not read peer address: ") +
+                                 ::gai_strerror(result));
+    }
+    return host.data();
+}
+
 std::string infer_remote(const Endpoint &endpoint,
                          std::string_view prompt,
                          std::uint32_t max_tokens,
@@ -210,7 +235,7 @@ std::string infer_remote(ByteStream &stream, std::string_view prompt, std::uint3
     const Message response = receive_message(stream);
     if (response.type == MessageType::Error)
     {
-        throw std::runtime_error("worker error: " + parse_text_message(response));
+        throw RemoteWorkerError(parse_text_message(response));
     }
     if (response.type != MessageType::InferResponse)
     {

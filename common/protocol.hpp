@@ -18,6 +18,8 @@ enum class MessageType : std::uint8_t
 {
     InferRequest = 0x01,
     InferResponse = 0x02,
+    RegisterWorker = 0x03,
+    RegisterAck = 0x04,
     Error = 0xFF,
 };
 
@@ -67,6 +69,10 @@ private:
 [[nodiscard]] InferRequest parse_infer_request(const Message &message);
 [[nodiscard]] Message make_text_message(MessageType type, std::string_view text);
 [[nodiscard]] std::string parse_text_message(const Message &message);
+[[nodiscard]] Message make_worker_registration(std::uint16_t callback_port);
+[[nodiscard]] std::uint16_t parse_worker_registration(const Message &message);
+[[nodiscard]] Message make_registration_ack();
+void parse_registration_ack(const Message &message);
 
 void set_socket_timeouts(int fd, int timeout_seconds);
 void write_all(ByteStream &stream, const void *data, std::size_t size);

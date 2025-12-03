@@ -1,34 +1,41 @@
 #include "common/network.hpp"
 #include "common/protocol.hpp"
 #include "common/tls.hpp"
+#include "coordinator/registration.hpp"
+#include "coordinator/registry.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <thread>
 
 namespace
 {
 
 struct Options
 {
-    shard::Endpoint worker{"127.0.0.1", 9000};
+    shard::Endpoint listen{"0.0.0.0", 9000};
     shard::TlsCredentials tls;
-    std::string prompt;
-    std::uint32_t max_tokens = 64;
     int timeout_seconds = 300;
 };
+
+std::mutex output_mutex;
 
 [[noreturn]] void usage(const char *program, int status)
 {
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
-        << " --worker HOST:PORT --prompt TEXT [--max-tokens 1..256]"
-           " [--timeout SECONDS] --cert FILE --key FILE --ca FILE\n";
+        << " [--listen HOST:PORT] [--timeout SECONDS] --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
 
@@ -54,7 +61,6 @@ unsigned long parse_number(std::string_view text, std::string_view name)
 Options parse_options(int argc, char **argv)
 {
     Options options;
-    bool worker_set = false;
     for (int index = 1; index < argc; ++index)
     {
         const std::string_view argument = argv[index];
@@ -67,23 +73,9 @@ Options parse_options(int argc, char **argv)
             throw std::invalid_argument(std::string(argument) + " requires a value");
         }
         const std::string_view value = argv[++index];
-        if (argument == "--worker")
+        if (argument == "--listen")
         {
-            options.worker = shard::parse_endpoint(value);
-            worker_set = true;
-        }
-        else if (argument == "--prompt")
-        {
-            options.prompt = value;
-        }
-        else if (argument == "--max-tokens")
-        {
-            const auto parsed = parse_number(value, "max-tokens");
-            if (parsed == 0 || parsed > shard::kMaxGenerationTokens)
-            {
-                throw std::invalid_argument("max-tokens must be between 1 and 256");
-            }
-            options.max_tokens = static_cast<std::uint32_t>(parsed);
+            options.listen = shard::parse_endpoint(value);
         }
         else if (argument == "--timeout")
         {
@@ -111,20 +103,163 @@ Options parse_options(int argc, char **argv)
             throw std::invalid_argument("unknown option: " + std::string(argument));
         }
     }
-    if (!worker_set)
-    {
-        throw std::invalid_argument("--worker is required");
-    }
-    if (options.prompt.empty())
-    {
-        throw std::invalid_argument("--prompt is required and must not be empty");
-    }
     if (options.tls.certificate.empty() || options.tls.private_key.empty() ||
         options.tls.certificate_authority.empty())
     {
         throw std::invalid_argument("--cert, --key, and --ca are required");
     }
     return options;
+}
+
+void registration_loop(int listener_fd,
+                       const shard::TlsContext &tls,
+                       shard::WorkerRegistry &registry,
+                       std::atomic_bool &stop,
+                       int timeout_seconds)
+{
+    while (!stop.load())
+    {
+        shard::UniqueFd client(::accept(listener_fd, nullptr, nullptr));
+        if (!client)
+        {
+            if (stop.load())
+            {
+                return;
+            }
+            std::lock_guard lock(output_mutex);
+            std::cerr << "\n[WARN] Registration accept failed: " << std::strerror(errno) << '\n';
+            continue;
+        }
+        try
+        {
+            shard::set_socket_timeouts(client.get(), timeout_seconds);
+            const shard::HandledRegistration registration =
+                shard::handle_worker_registration(client.get(), tls, registry);
+            std::lock_guard lock(output_mutex);
+            std::cout << "\n[INFO] "
+                      << (registration.result == shard::RegistrationResult::Added ? "Registered "
+                                                                                  : "Refreshed ")
+                      << registration.worker.identity << " at "
+                      << shard::format_endpoint(registration.worker.endpoint) << '\n';
+        }
+        catch (const std::exception &error)
+        {
+            std::lock_guard lock(output_mutex);
+            std::cerr << "\n[WARN] Registration rejected: " << error.what() << '\n';
+        }
+    }
+}
+
+void print_help()
+{
+    std::cout << "Commands:\n"
+                 "  workers                 List registered workers\n"
+                 "  infer MAX_TOKENS PROMPT Run inference on the registered worker\n"
+                 "  jobs                    Show active inference jobs\n"
+                 "  help                    Show this help\n"
+                 "  quit                    Stop the coordinator\n";
+}
+
+void list_workers(const shard::WorkerRegistry &registry)
+{
+    const auto workers = registry.workers();
+    if (workers.empty())
+    {
+        std::cout << "No workers registered\n";
+        return;
+    }
+    for (const auto &worker : workers)
+    {
+        std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << '\n';
+    }
+}
+
+void infer(std::string_view arguments,
+           shard::WorkerRegistry &registry,
+           const shard::TlsContext &tls,
+           int timeout_seconds)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string token_text;
+    input >> token_text;
+    std::string prompt;
+    std::getline(input >> std::ws, prompt);
+    if (token_text.empty() || prompt.empty())
+    {
+        throw std::invalid_argument("usage: infer MAX_TOKENS PROMPT");
+    }
+    const unsigned long parsed = parse_number(token_text, "max tokens");
+    if (parsed == 0 || parsed > shard::kMaxGenerationTokens)
+    {
+        throw std::invalid_argument("max tokens must be between 1 and 256");
+    }
+    const auto worker = registry.first_worker();
+    if (!worker)
+    {
+        throw std::runtime_error("no workers are registered");
+    }
+    try
+    {
+        shard::UniqueFd socket = shard::connect_tcp(worker->endpoint, timeout_seconds);
+        shard::TlsStream stream = tls.connect(socket.get());
+        stream.verify_peer_fingerprint(worker->fingerprint);
+        std::cout << shard::infer_remote(stream, prompt, static_cast<std::uint32_t>(parsed))
+                  << '\n';
+    }
+    catch (const shard::RemoteWorkerError &error)
+    {
+        throw std::runtime_error("worker error: " + std::string(error.what()));
+    }
+    catch (...)
+    {
+        registry.remove(worker->identity, worker->fingerprint);
+        throw;
+    }
+}
+
+void run_console(shard::WorkerRegistry &registry, const shard::TlsContext &tls, int timeout_seconds)
+{
+    print_help();
+    std::string line;
+    while (std::cout << "shard> " && std::getline(std::cin, line))
+    {
+        const std::size_t separator = line.find_first_of(" \t");
+        const std::string command = line.substr(0, separator);
+        const std::string_view arguments = separator == std::string::npos
+                                               ? std::string_view{}
+                                               : std::string_view(line).substr(separator + 1);
+        try
+        {
+            if (command == "quit" || command == "exit")
+            {
+                return;
+            }
+            if (command == "help")
+            {
+                print_help();
+            }
+            else if (command == "workers")
+            {
+                list_workers(registry);
+            }
+            else if (command == "jobs")
+            {
+                std::cout << "No active jobs\n";
+            }
+            else if (command == "infer")
+            {
+                infer(arguments, registry, tls, timeout_seconds);
+            }
+            else if (!command.empty())
+            {
+                std::cerr << "Unknown command. Type 'help' for usage.\n";
+            }
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[ERROR] " << error.what() << '\n';
+        }
+    }
 }
 
 } // namespace
@@ -134,14 +269,33 @@ int main(int argc, char **argv)
     try
     {
         const Options options = parse_options(argc, argv);
-        shard::TlsContext tls(shard::TlsRole::Client, options.tls);
-        shard::UniqueFd socket = shard::connect_tcp(options.worker, options.timeout_seconds);
-        shard::TlsStream stream = tls.connect(socket.get());
-        std::cout << "[TX] Sending inference request\n";
-        const std::string response =
-            shard::infer_remote(stream, options.prompt, options.max_tokens);
-        std::cout << "[RX] Inference response received\n"
-                  << response << "\n[PASS] Remote inference completed\n";
+        shard::TlsContext registration_tls(shard::TlsRole::Server, options.tls);
+        shard::TlsContext callback_tls(shard::TlsRole::Client, options.tls);
+        shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
+        shard::WorkerRegistry registry;
+        std::atomic_bool stop = false;
+        std::thread registration_thread(registration_loop,
+                                        listener.get(),
+                                        std::cref(registration_tls),
+                                        std::ref(registry),
+                                        std::ref(stop),
+                                        options.timeout_seconds);
+        std::cout << "[INFO] Listening for workers on " << shard::format_endpoint(options.listen)
+                  << '\n';
+        try
+        {
+            run_console(registry, callback_tls, options.timeout_seconds);
+        }
+        catch (...)
+        {
+            stop.store(true);
+            ::shutdown(listener.get(), SHUT_RDWR);
+            registration_thread.join();
+            throw;
+        }
+        stop.store(true);
+        ::shutdown(listener.get(), SHUT_RDWR);
+        registration_thread.join();
         return 0;
     }
     catch (const std::exception &error)
