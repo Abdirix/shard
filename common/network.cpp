@@ -2,11 +2,12 @@
 
 #include "common/protocol.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
-#include <limits>
-#include <netinet/in.h>
+#include <netdb.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -48,107 +49,157 @@ void UniqueFd::reset(int fd) noexcept
     fd_ = fd;
 }
 
-std::uint16_t parse_loopback_endpoint(std::string_view endpoint)
+Endpoint parse_endpoint(std::string_view endpoint)
 {
     const std::size_t colon = endpoint.rfind(':');
     if (colon == std::string_view::npos)
     {
-        throw std::invalid_argument("worker endpoint must be HOST:PORT");
+        throw std::invalid_argument("endpoint must be HOST:PORT");
     }
     const std::string_view host = endpoint.substr(0, colon);
-    if (host != "127.0.0.1" && host != "localhost")
+    if (host.empty())
     {
-        throw std::invalid_argument("V0 only permits the localhost worker address");
+        throw std::invalid_argument("endpoint host is missing");
     }
-    const std::string port_text(endpoint.substr(colon + 1));
+    if (host.find(':') != std::string_view::npos)
+    {
+        throw std::invalid_argument("IPv6 endpoint syntax is not supported");
+    }
+    const std::string_view port_text = endpoint.substr(colon + 1);
     if (port_text.empty())
     {
-        throw std::invalid_argument("worker port is missing");
+        throw std::invalid_argument("endpoint port is missing");
     }
-    std::size_t consumed = 0;
-    unsigned long value = 0;
-    try
+    std::uint32_t value = 0;
+    const auto [end, error] =
+        std::from_chars(port_text.data(), port_text.data() + port_text.size(), value);
+    if (error != std::errc{} || end != port_text.data() + port_text.size())
     {
-        value = std::stoul(port_text, &consumed);
+        throw std::invalid_argument("endpoint port is not a number");
     }
-    catch (const std::exception &)
+    if (value == 0 || value > 65535)
     {
-        throw std::invalid_argument("worker port is not a number");
+        throw std::invalid_argument("endpoint port must be between 1 and 65535");
     }
-    if (consumed != port_text.size() || value == 0 ||
-        value > std::numeric_limits<std::uint16_t>::max())
-    {
-        throw std::invalid_argument("worker port must be between 1 and 65535");
-    }
-    return static_cast<std::uint16_t>(value);
+    return {std::string(host), static_cast<std::uint16_t>(value)};
 }
 
-UniqueFd connect_loopback(std::uint16_t port, int timeout_seconds)
+std::string format_endpoint(const Endpoint &endpoint)
 {
-    UniqueFd socket(::socket(AF_INET, SOCK_STREAM, 0));
-    if (!socket)
-    {
-        throw std::runtime_error(std::string("could not create socket: ") + std::strerror(errno));
-    }
-    set_socket_timeouts(socket.get(), timeout_seconds);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::connect(socket.get(), reinterpret_cast<const sockaddr *>(&address), sizeof(address)) < 0)
-    {
-        throw std::runtime_error(std::string("could not connect to 127.0.0.1:") +
-                                 std::to_string(port) + ": " + std::strerror(errno));
-    }
-    return socket;
+    return endpoint.host + ':' + std::to_string(endpoint.port);
 }
 
-UniqueFd create_loopback_listener(std::uint16_t port, int backlog)
+UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds)
 {
-    UniqueFd socket(::socket(AF_INET, SOCK_STREAM, 0));
-    if (!socket)
+    if (endpoint.host.empty() || endpoint.port == 0)
     {
-        throw std::runtime_error(std::string("could not create socket: ") + std::strerror(errno));
+        throw std::invalid_argument("connection endpoint must contain a host and non-zero port");
     }
-    const int reuse = 1;
-    if (::setsockopt(socket.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0)
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *addresses = nullptr;
+    const std::string port = std::to_string(endpoint.port);
+    const int lookup = ::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &addresses);
+    if (lookup != 0)
     {
-        throw std::runtime_error(std::string("could not set SO_REUSEADDR: ") +
-                                 std::strerror(errno));
+        throw std::runtime_error("could not resolve " + format_endpoint(endpoint) + ": " +
+                                 ::gai_strerror(lookup));
     }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::bind(socket.get(), reinterpret_cast<const sockaddr *>(&address), sizeof(address)) < 0)
+    int last_error = 0;
+    for (const addrinfo *address = addresses; address != nullptr; address = address->ai_next)
     {
-        throw std::runtime_error(std::string("could not bind 127.0.0.1:") + std::to_string(port) +
-                                 ": " + std::strerror(errno));
+        UniqueFd socket(::socket(address->ai_family, address->ai_socktype, address->ai_protocol));
+        if (!socket)
+        {
+            last_error = errno;
+            continue;
+        }
+        set_socket_timeouts(socket.get(), timeout_seconds);
+        if (::connect(socket.get(), address->ai_addr, address->ai_addrlen) == 0)
+        {
+            ::freeaddrinfo(addresses);
+            return socket;
+        }
+        last_error = errno;
     }
-    if (::listen(socket.get(), backlog) < 0)
+    ::freeaddrinfo(addresses);
+    throw std::runtime_error("could not connect to " + format_endpoint(endpoint) + ": " +
+                             std::strerror(last_error));
+}
+
+UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog)
+{
+    if (endpoint.host.empty())
     {
-        throw std::runtime_error(std::string("could not listen: ") + std::strerror(errno));
+        throw std::invalid_argument("listener endpoint must contain a host");
     }
-    return socket;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    addrinfo *addresses = nullptr;
+    const std::string port = std::to_string(endpoint.port);
+    const int lookup = ::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &addresses);
+    if (lookup != 0)
+    {
+        throw std::runtime_error("could not resolve " + format_endpoint(endpoint) + ": " +
+                                 ::gai_strerror(lookup));
+    }
+    int last_error = 0;
+    for (const addrinfo *address = addresses; address != nullptr; address = address->ai_next)
+    {
+        UniqueFd socket(::socket(address->ai_family, address->ai_socktype, address->ai_protocol));
+        if (!socket)
+        {
+            last_error = errno;
+            continue;
+        }
+        const int reuse = 1;
+        if (::setsockopt(socket.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0)
+        {
+            last_error = errno;
+            continue;
+        }
+        if (::bind(socket.get(), address->ai_addr, address->ai_addrlen) < 0 ||
+            ::listen(socket.get(), backlog) < 0)
+        {
+            last_error = errno;
+            continue;
+        }
+        ::freeaddrinfo(addresses);
+        return socket;
+    }
+    ::freeaddrinfo(addresses);
+    throw std::runtime_error("could not listen on " + format_endpoint(endpoint) + ": " +
+                             std::strerror(last_error));
 }
 
 std::uint16_t listener_port(int fd)
 {
-    sockaddr_in address{};
+    sockaddr_storage address{};
     socklen_t length = sizeof(address);
     if (::getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length) < 0)
     {
         throw std::runtime_error(std::string("getsockname failed: ") + std::strerror(errno));
     }
-    return ntohs(address.sin_port);
+    if (address.ss_family == AF_INET)
+    {
+        return ntohs(reinterpret_cast<const sockaddr_in *>(&address)->sin_port);
+    }
+    if (address.ss_family == AF_INET6)
+    {
+        return ntohs(reinterpret_cast<const sockaddr_in6 *>(&address)->sin6_port);
+    }
+    throw std::runtime_error("listener does not use an IP socket");
 }
 
-std::string infer_remote(std::uint16_t port,
+std::string infer_remote(const Endpoint &endpoint,
                          std::string_view prompt,
                          std::uint32_t max_tokens,
                          int timeout_seconds)
 {
-    UniqueFd socket = connect_loopback(port, timeout_seconds);
+    UniqueFd socket = connect_tcp(endpoint, timeout_seconds);
     send_message(socket.get(), make_infer_request(prompt, max_tokens));
     const Message response = receive_message(socket.get());
     if (response.type == MessageType::Error)

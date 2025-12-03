@@ -40,16 +40,23 @@ template <typename Function> void expect_error(Function &&function, std::string_
 
 void test_endpoint_parser()
 {
-    CHECK(shard::parse_loopback_endpoint("127.0.0.1:9000") == 9000);
-    CHECK(shard::parse_loopback_endpoint("localhost:65535") == 65535);
-    expect_error([] { (void)shard::parse_loopback_endpoint("0.0.0.0:9000"); }, "localhost");
-    expect_error([] { (void)shard::parse_loopback_endpoint("localhost:0"); }, "between");
-    expect_error([] { (void)shard::parse_loopback_endpoint("localhost:nope"); }, "number");
+    const shard::Endpoint loopback = shard::parse_endpoint("127.0.0.1:9000");
+    CHECK(loopback.host == "127.0.0.1");
+    CHECK(loopback.port == 9000);
+    const shard::Endpoint hostname = shard::parse_endpoint("worker.local:65535");
+    CHECK(hostname.host == "worker.local");
+    CHECK(hostname.port == 65535);
+    CHECK(shard::format_endpoint(hostname) == "worker.local:65535");
+    expect_error([] { (void)shard::parse_endpoint("9000"); }, "HOST:PORT");
+    expect_error([] { (void)shard::parse_endpoint(":9000"); }, "host");
+    expect_error([] { (void)shard::parse_endpoint("localhost:0"); }, "between");
+    expect_error([] { (void)shard::parse_endpoint("localhost:nope"); }, "number");
+    expect_error([] { (void)shard::parse_endpoint("[::1]:9000"); }, "IPv6");
 }
 
 void test_mock_worker_response()
 {
-    shard::UniqueFd listener = shard::create_loopback_listener(0);
+    shard::UniqueFd listener = shard::create_tcp_listener({"127.0.0.1", 0});
     const std::uint16_t port = shard::listener_port(listener.get());
     std::exception_ptr server_error;
     std::thread server(
@@ -76,7 +83,7 @@ void test_mock_worker_response()
                 server_error = std::current_exception();
             }
         });
-    const std::string response = shard::infer_remote(port, "What is Linux?", 12, 2);
+    const std::string response = shard::infer_remote({"127.0.0.1", port}, "What is Linux?", 12, 2);
     server.join();
     if (server_error)
     {
@@ -87,7 +94,7 @@ void test_mock_worker_response()
 
 void test_worker_error_propagation()
 {
-    shard::UniqueFd listener = shard::create_loopback_listener(0);
+    shard::UniqueFd listener = shard::create_tcp_listener({"127.0.0.1", 0});
     const std::uint16_t port = shard::listener_port(listener.get());
     std::thread server(
         [&]
@@ -98,17 +105,17 @@ void test_worker_error_propagation()
                 client.get(),
                 shard::make_text_message(shard::MessageType::Error, "context capacity exceeded"));
         });
-    expect_error([&] { (void)shard::infer_remote(port, "prompt", 3, 2); },
+    expect_error([&] { (void)shard::infer_remote({"127.0.0.1", port}, "prompt", 3, 2); },
                  "context capacity exceeded");
     server.join();
 }
 
 void test_connection_failure()
 {
-    shard::UniqueFd listener = shard::create_loopback_listener(0);
+    shard::UniqueFd listener = shard::create_tcp_listener({"127.0.0.1", 0});
     const std::uint16_t unused_port = shard::listener_port(listener.get());
     listener.reset();
-    expect_error([&] { (void)shard::infer_remote(unused_port, "prompt", 3, 1); },
+    expect_error([&] { (void)shard::infer_remote({"127.0.0.1", unused_port}, "prompt", 3, 1); },
                  "could not connect");
 }
 

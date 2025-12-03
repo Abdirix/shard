@@ -7,6 +7,12 @@
 namespace shard
 {
 
+struct Endpoint
+{
+    std::string host;
+    std::uint16_t port;
+};
+
 class UniqueFd
 {
 public:
@@ -36,11 +42,12 @@ private:
     int fd_ = -1;
 };
 
-[[nodiscard]] std::uint16_t parse_loopback_endpoint(std::string_view endpoint);
-[[nodiscard]] UniqueFd connect_loopback(std::uint16_t port, int timeout_seconds);
-[[nodiscard]] UniqueFd create_loopback_listener(std::uint16_t port, int backlog = 8);
+[[nodiscard]] Endpoint parse_endpoint(std::string_view endpoint);
+[[nodiscard]] std::string format_endpoint(const Endpoint &endpoint);
+[[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds);
+[[nodiscard]] UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog = 8);
 [[nodiscard]] std::uint16_t listener_port(int fd);
-[[nodiscard]] std::string infer_remote(std::uint16_t port,
+[[nodiscard]] std::string infer_remote(const Endpoint &endpoint,
                                        std::string_view prompt,
                                        std::uint32_t max_tokens,
                                        int timeout_seconds);

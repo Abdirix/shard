@@ -32,7 +32,7 @@ void handle_signal(int)
 struct Options
 {
     std::string model_path;
-    std::uint16_t port = 9000;
+    shard::Endpoint listen{"127.0.0.1", 9000};
     std::uint32_t context_size = 2048;
     int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
     int timeout_seconds = 300;
@@ -62,7 +62,7 @@ unsigned long parse_number(std::string_view text, std::string_view name)
 {
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
-        << " --model FILE.gguf [--port PORT] [--context TOKENS] [--threads N]"
+        << " --model FILE.gguf [--listen HOST:PORT] [--context TOKENS] [--threads N]"
            " [--timeout SECONDS] [--once]\n";
     std::exit(status);
 }
@@ -91,14 +91,9 @@ Options parse_options(int argc, char **argv)
         {
             options.model_path = value;
         }
-        else if (argument == "--port")
+        else if (argument == "--listen")
         {
-            const auto parsed = parse_number(value, "port");
-            if (parsed == 0 || parsed > 65535)
-            {
-                throw std::invalid_argument("port must be between 1 and 65535");
-            }
-            options.port = static_cast<std::uint16_t>(parsed);
+            options.listen = shard::parse_endpoint(value);
         }
         else if (argument == "--context")
         {
@@ -182,8 +177,8 @@ int main(int argc, char **argv)
         std::cout << "[INFO] Loading model " << options.model_path << '\n';
         shard::InferenceEngine engine(options.model_path, options.context_size, options.threads);
         std::cout << "[INFO] Model loaded (context " << engine.context_size() << ")\n";
-        shard::UniqueFd listener = shard::create_loopback_listener(options.port);
-        std::cout << "[INFO] Listening on 127.0.0.1:" << options.port << '\n';
+        shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
+        std::cout << "[INFO] Listening on " << shard::format_endpoint(options.listen) << '\n';
 
         struct sigaction action{};
         action.sa_handler = handle_signal;

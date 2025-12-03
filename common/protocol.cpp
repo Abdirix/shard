@@ -186,55 +186,69 @@ void set_socket_timeouts(int fd, int timeout_seconds)
     }
 }
 
-void write_all(int fd, const void *data, std::size_t size)
+std::size_t SocketStream::read_some(void *data, std::size_t size)
+{
+    while (true)
+    {
+        const ssize_t result = ::recv(fd_, data, size, 0);
+        if (result >= 0)
+        {
+            return static_cast<std::size_t>(result);
+        }
+        if (errno != EINTR)
+        {
+            throw_io_error("socket read");
+        }
+    }
+}
+
+std::size_t SocketStream::write_some(const void *data, std::size_t size)
+{
+    while (true)
+    {
+        const ssize_t result = ::send(fd_, data, size, MSG_NOSIGNAL);
+        if (result >= 0)
+        {
+            return static_cast<std::size_t>(result);
+        }
+        if (errno != EINTR)
+        {
+            throw_io_error("socket write");
+        }
+    }
+}
+
+void write_all(ByteStream &stream, const void *data, std::size_t size)
 {
     const auto *bytes = static_cast<const std::uint8_t *>(data);
     std::size_t written = 0;
     while (written < size)
     {
-        const ssize_t result = ::send(fd, bytes + written, size - written, MSG_NOSIGNAL);
-        if (result > 0)
-        {
-            written += static_cast<std::size_t>(result);
-            continue;
-        }
-        if (result < 0 && errno == EINTR)
-        {
-            continue;
-        }
+        const std::size_t result = stream.write_some(bytes + written, size - written);
         if (result == 0)
         {
             throw ProtocolError("connection closed while writing a message");
         }
-        throw_io_error("socket write");
+        written += result;
     }
 }
 
-void read_exact(int fd, void *data, std::size_t size)
+void read_exact(ByteStream &stream, void *data, std::size_t size)
 {
     auto *bytes = static_cast<std::uint8_t *>(data);
     std::size_t received = 0;
     while (received < size)
     {
-        const ssize_t result = ::recv(fd, bytes + received, size - received, 0);
-        if (result > 0)
-        {
-            received += static_cast<std::size_t>(result);
-            continue;
-        }
-        if (result < 0 && errno == EINTR)
-        {
-            continue;
-        }
+        const std::size_t result = stream.read_some(bytes + received, size - received);
         if (result == 0)
         {
             throw ProtocolError("connection closed before a complete message was received");
         }
-        throw_io_error("socket read");
+        received += result;
     }
 }
 
-void send_message(int fd, const Message &message)
+void send_message(ByteStream &stream, const Message &message)
 {
     if (message.payload.size() > kMaxPayloadSize ||
         message.payload.size() > std::numeric_limits<std::uint32_t>::max())
@@ -250,17 +264,17 @@ void send_message(int fd, const Message &message)
     std::uint8_t header[kHeaderSize]{};
     header[0] = raw_type;
     std::memcpy(header + 1, &network_size, sizeof(network_size));
-    write_all(fd, header, sizeof(header));
+    write_all(stream, header, sizeof(header));
     if (!message.payload.empty())
     {
-        write_all(fd, message.payload.data(), message.payload.size());
+        write_all(stream, message.payload.data(), message.payload.size());
     }
 }
 
-Message receive_message(int fd)
+Message receive_message(ByteStream &stream)
 {
     std::uint8_t header[kHeaderSize]{};
-    read_exact(fd, header, sizeof(header));
+    read_exact(stream, header, sizeof(header));
     if (!is_known_type(header[0]))
     {
         throw ProtocolError("received an unknown message type");
@@ -276,9 +290,33 @@ Message receive_message(int fd)
     message.payload.resize(payload_size);
     if (payload_size != 0)
     {
-        read_exact(fd, message.payload.data(), message.payload.size());
+        read_exact(stream, message.payload.data(), message.payload.size());
     }
     return message;
+}
+
+void write_all(int fd, const void *data, std::size_t size)
+{
+    SocketStream stream(fd);
+    write_all(stream, data, size);
+}
+
+void read_exact(int fd, void *data, std::size_t size)
+{
+    SocketStream stream(fd);
+    read_exact(stream, data, size);
+}
+
+void send_message(int fd, const Message &message)
+{
+    SocketStream stream(fd);
+    send_message(stream, message);
+}
+
+Message receive_message(int fd)
+{
+    SocketStream stream(fd);
+    return receive_message(stream);
 }
 
 } // namespace shard

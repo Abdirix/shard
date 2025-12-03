@@ -15,7 +15,7 @@ namespace
 
 struct Options
 {
-    std::uint16_t port = 9000;
+    shard::Endpoint worker{"127.0.0.1", 9000};
     std::string prompt;
     std::uint32_t max_tokens = 64;
     int timeout_seconds = 300;
@@ -25,7 +25,7 @@ struct Options
 {
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
-        << " --worker 127.0.0.1:PORT --prompt TEXT [--max-tokens 1..256]"
+        << " --worker HOST:PORT --prompt TEXT [--max-tokens 1..256]"
            " [--timeout SECONDS]\n";
     std::exit(status);
 }
@@ -67,7 +67,7 @@ Options parse_options(int argc, char **argv)
         const std::string_view value = argv[++index];
         if (argument == "--worker")
         {
-            options.port = shard::parse_loopback_endpoint(value);
+            options.worker = shard::parse_endpoint(value);
             worker_set = true;
         }
         else if (argument == "--prompt")
@@ -117,7 +117,7 @@ int main(int argc, char **argv)
         const Options options = parse_options(argc, argv);
         std::cout << "[TX] Sending inference request\n";
         const std::string response = shard::infer_remote(
-            options.port, options.prompt, options.max_tokens, options.timeout_seconds);
+            options.worker, options.prompt, options.max_tokens, options.timeout_seconds);
         std::cout << "[RX] Inference response received\n"
                   << response << "\n[PASS] Remote inference completed\n";
         return 0;

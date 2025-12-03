@@ -39,6 +39,29 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class ByteStream
+{
+public:
+    virtual ~ByteStream() = default;
+
+    [[nodiscard]] virtual std::size_t read_some(void *data, std::size_t size) = 0;
+    [[nodiscard]] virtual std::size_t write_some(const void *data, std::size_t size) = 0;
+};
+
+class SocketStream final : public ByteStream
+{
+public:
+    explicit SocketStream(int fd) noexcept : fd_(fd)
+    {
+    }
+
+    [[nodiscard]] std::size_t read_some(void *data, std::size_t size) override;
+    [[nodiscard]] std::size_t write_some(const void *data, std::size_t size) override;
+
+private:
+    int fd_;
+};
+
 [[nodiscard]] bool is_valid_utf8(std::string_view text);
 [[nodiscard]] Message make_infer_request(std::string_view prompt, std::uint32_t max_tokens);
 [[nodiscard]] InferRequest parse_infer_request(const Message &message);
@@ -46,6 +69,11 @@ public:
 [[nodiscard]] std::string parse_text_message(const Message &message);
 
 void set_socket_timeouts(int fd, int timeout_seconds);
+void write_all(ByteStream &stream, const void *data, std::size_t size);
+void read_exact(ByteStream &stream, void *data, std::size_t size);
+void send_message(ByteStream &stream, const Message &message);
+[[nodiscard]] Message receive_message(ByteStream &stream);
+
 void write_all(int fd, const void *data, std::size_t size);
 void read_exact(int fd, void *data, std::size_t size);
 void send_message(int fd, const Message &message);
