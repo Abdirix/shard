@@ -31,6 +31,12 @@ target_link_libraries(shard_coordinator PUBLIC shard_common)
 target_compile_options(shard_coordinator PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(shard-coordinator PRIVATE shard_coordinator)
 target_compile_options(shard-coordinator PRIVATE -Wall -Wextra -Wpedantic)
+install(TARGETS shard-coordinator RUNTIME DESTINATION bin)
+install(PROGRAMS scripts/generate-dev-certs.sh
+    DESTINATION bin
+    RENAME shard-generate-dev-certs)
+install(FILES README.md LICENSE DESTINATION share/doc/shard)
+install(FILES docs/validation.md DESTINATION share/doc/shard/docs)
 
 if(SHARD_BUILD_WORKER)
     set(LLAMA_CPP_SOURCE "$ENV{LLAMA_CPP_SOURCE}" CACHE PATH
@@ -59,6 +65,7 @@ if(SHARD_BUILD_WORKER)
     )
     target_link_libraries(shard-worker PRIVATE shard_common llama)
     target_compile_options(shard-worker PRIVATE -Wall -Wextra -Wpedantic)
+    install(TARGETS shard-worker RUNTIME DESTINATION bin)
 endif()
 if(SHARD_BUILD_TESTS)
     enable_testing()

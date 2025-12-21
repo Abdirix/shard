@@ -1,20 +1,19 @@
 # Shard
 
-Shard is a C++20 distributed inference runtime built around llama.cpp. The goal
-is to let a coordinator send inference work to independent workers through a
-small, explicit protocol that can later scale beyond one machine.
+Shard is a small distributed inference runtime for sending GGUF model requests
+to workers on other machines. It keeps the protocol and scheduling logic
+explicit so the system can grow into a dedicated inference scheduler.
 
-V0 proves that boundary locally: a coordinator sends a prompt over TCP, a
-worker runs a GGUF model, and the generated text is returned as one response.
+## V1
 
-## What the MVP does
+- Workers register their callback address with the coordinator.
+- Mutual TLS authenticates every coordinator and worker connection.
+- The coordinator schedules jobs across available workers in round-robin order.
+- One job runs per worker; requests are rejected immediately when all are busy.
+- Workers load local GGUF models through a pinned llama.cpp revision.
 
-- Loads a GGUF model once through a pinned llama.cpp revision
-- Runs the coordinator and worker as separate processes
-- Binds the worker to `127.0.0.1` and handles one request at a time
-- Handles partial I/O, timeouts, disconnects, and malformed messages
-- Limits messages to 1 MiB and generation to 256 tokens
-- Tests the protocol and coordinator-to-mock-worker TCP path
+V1 is designed for a private LAN. It does not yet provide heartbeats, automatic
+re-registration, request queues, token streaming, or Internet-facing hardening.
 
 ## Build and test
 
@@ -25,37 +24,40 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-For a protocol-only build, add `-DSHARD_BUILD_WORKER=OFF` to the CMake command.
-The flake provides the pinned llama.cpp source; the build never downloads model
-weights.
+The Nix package and apps can also be built with `nix build path:.`.
 
 ## Run
 
-Start a worker with a local GGUF model:
+Generate development certificates. Keep the CA and private keys out of Git.
 
 ```bash
-./build/shard-worker --model /path/to/model.gguf --port 9000
+nix run path:.#generate-certs -- certs
 ```
 
-Send it a prompt:
+Start the coordinator on the machine workers can reach:
 
 ```bash
-./build/shard-coordinator \
-  --worker 127.0.0.1:9000 \
-  --prompt "What is Linux?" \
-  --max-tokens 64
+nix run path:.#coordinator -- \
+  --listen 0.0.0.0:9000 \
+  --cert certs/shard-coordinator.crt \
+  --key certs/shard-coordinator.key \
+  --ca certs/ca.crt
 ```
 
-Messages use a 1-byte type and 4-byte network-order payload length. Inference
-requests contain a token limit followed by a UTF-8 prompt; responses contain
-UTF-8 text or an explicit error.
+Start a worker, replacing the coordinator address and model path:
 
-## Project status
+```bash
+nix run path:.#worker -- \
+  --model /path/to/model.gguf \
+  --listen 0.0.0.0:9001 \
+  --coordinator 192.168.1.10:9000 \
+  --cert certs/worker-one.crt \
+  --key certs/worker-one.key \
+  --ca certs/ca.crt
+```
 
-The worker compiles and links against the pinned llama.cpp API, and the release
-and sanitizer test suites pass. No GGUF model was available in the release
-environment, so real token generation, latency, and memory use are not yet
-measured.
+The coordinator accepts `workers`, `infer MAX_TOKENS PROMPT`, `jobs`, `help`,
+and `quit`. Open the coordinator registration port and each worker callback
+port only on the private network.
 
-Next steps are a real-model benchmark, worker registration, scheduling, and a
-secure transport before allowing remote connections.
+See [docs/validation.md](docs/validation.md) for the two-machine V1 test.
