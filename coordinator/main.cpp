@@ -3,6 +3,7 @@
 #include "common/tls.hpp"
 #include "coordinator/registration.hpp"
 #include "coordinator/registry.hpp"
+#include "coordinator/scheduler.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <utility>
 
 namespace
 {
@@ -154,8 +156,8 @@ void print_help()
 {
     std::cout << "Commands:\n"
                  "  workers                 List registered workers\n"
-                 "  infer MAX_TOKENS PROMPT Run inference on the registered worker\n"
-                 "  jobs                    Show active inference jobs\n"
+                 "  infer MAX_TOKENS PROMPT Start an inference job\n"
+                 "  jobs                    Show inference jobs and results\n"
                  "  help                    Show this help\n"
                  "  quit                    Stop the coordinator\n";
 }
@@ -170,14 +172,12 @@ void list_workers(const shard::WorkerRegistry &registry)
     }
     for (const auto &worker : workers)
     {
-        std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << '\n';
+        std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << "  "
+                  << (worker.busy ? "busy" : "ready") << '\n';
     }
 }
 
-void infer(std::string_view arguments,
-           shard::WorkerRegistry &registry,
-           const shard::TlsContext &tls,
-           int timeout_seconds)
+void infer(std::string_view arguments, shard::InferenceScheduler &scheduler)
 {
     std::istringstream input{std::string(arguments)};
     std::string token_text;
@@ -193,31 +193,27 @@ void infer(std::string_view arguments,
     {
         throw std::invalid_argument("max tokens must be between 1 and 256");
     }
-    const auto worker = registry.first_worker();
-    if (!worker)
+    const std::uint64_t job_id =
+        scheduler.submit(std::move(prompt), static_cast<std::uint32_t>(parsed));
+    std::cout << "Started job " << job_id << '\n';
+}
+
+void list_jobs(const shard::InferenceScheduler &scheduler)
+{
+    const auto jobs = scheduler.jobs();
+    if (jobs.empty())
     {
-        throw std::runtime_error("no workers are registered");
+        std::cout << "No jobs submitted\n";
+        return;
     }
-    try
+    for (const auto &job : jobs)
     {
-        shard::UniqueFd socket = shard::connect_tcp(worker->endpoint, timeout_seconds);
-        shard::TlsStream stream = tls.connect(socket.get());
-        stream.verify_peer_fingerprint(worker->fingerprint);
-        std::cout << shard::infer_remote(stream, prompt, static_cast<std::uint32_t>(parsed))
-                  << '\n';
-    }
-    catch (const shard::RemoteWorkerError &error)
-    {
-        throw std::runtime_error("worker error: " + std::string(error.what()));
-    }
-    catch (...)
-    {
-        registry.remove(worker->identity, worker->fingerprint);
-        throw;
+        std::cout << job.id << "  " << job.worker << "  " << shard::job_status_name(job.status)
+                  << "  " << job.detail << '\n';
     }
 }
 
-void run_console(shard::WorkerRegistry &registry, const shard::TlsContext &tls, int timeout_seconds)
+void run_console(shard::WorkerRegistry &registry, shard::InferenceScheduler &scheduler)
 {
     print_help();
     std::string line;
@@ -244,11 +240,11 @@ void run_console(shard::WorkerRegistry &registry, const shard::TlsContext &tls, 
             }
             else if (command == "jobs")
             {
-                std::cout << "No active jobs\n";
+                list_jobs(scheduler);
             }
             else if (command == "infer")
             {
-                infer(arguments, registry, tls, timeout_seconds);
+                infer(arguments, scheduler);
             }
             else if (!command.empty())
             {
@@ -273,6 +269,18 @@ int main(int argc, char **argv)
         shard::TlsContext callback_tls(shard::TlsRole::Client, options.tls);
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
         shard::WorkerRegistry registry;
+        shard::InferenceScheduler scheduler(
+            registry,
+            [&](const shard::WorkerRecord &worker,
+                std::string_view prompt,
+                std::uint32_t max_tokens)
+            {
+                shard::UniqueFd socket =
+                    shard::connect_tcp(worker.endpoint, options.timeout_seconds);
+                shard::TlsStream stream = callback_tls.connect(socket.get());
+                stream.verify_peer_fingerprint(worker.fingerprint);
+                return shard::infer_remote(stream, prompt, max_tokens);
+            });
         std::atomic_bool stop = false;
         std::thread registration_thread(registration_loop,
                                         listener.get(),
@@ -284,18 +292,20 @@ int main(int argc, char **argv)
                   << '\n';
         try
         {
-            run_console(registry, callback_tls, options.timeout_seconds);
+            run_console(registry, scheduler);
         }
         catch (...)
         {
             stop.store(true);
             ::shutdown(listener.get(), SHUT_RDWR);
             registration_thread.join();
+            scheduler.wait();
             throw;
         }
         stop.store(true);
         ::shutdown(listener.get(), SHUT_RDWR);
         registration_thread.join();
+        scheduler.wait();
         return 0;
     }
     catch (const std::exception &error)

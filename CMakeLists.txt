@@ -24,6 +24,7 @@ add_executable(shard-coordinator coordinator/main.cpp)
 add_library(shard_coordinator
     coordinator/registry.cpp
     coordinator/registration.cpp
+    coordinator/scheduler.cpp
 )
 target_include_directories(shard_coordinator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(shard_coordinator PUBLIC shard_common)
@@ -77,6 +78,11 @@ if(SHARD_BUILD_TESTS)
     target_compile_options(registry-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME registry COMMAND registry-tests)
 
+    add_executable(scheduler-tests tests/scheduler_test.cpp)
+    target_link_libraries(scheduler-tests PRIVATE shard_coordinator)
+    target_compile_options(scheduler-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME scheduler COMMAND scheduler-tests)
+
     add_executable(tls-tests tests/tls_test.cpp)
     target_link_libraries(tls-tests PRIVATE shard_common)
     target_compile_options(tls-tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -94,6 +100,6 @@ if(SHARD_BUILD_TESTS)
         COMMAND registration-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
     set_tests_properties(registration PROPERTIES FIXTURES_REQUIRED tls_certificates)
 
-    set_tests_properties(protocol network registry tls-certificates tls registration
+    set_tests_properties(protocol network registry scheduler tls-certificates tls registration
         PROPERTIES TIMEOUT 10)
 endif()
