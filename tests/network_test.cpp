@@ -2,6 +2,7 @@
 #include "common/protocol.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
@@ -119,6 +120,27 @@ void test_connection_failure()
                  "could not connect");
 }
 
+void test_connect_timeout_is_bounded()
+{
+    const auto start = std::chrono::steady_clock::now();
+    bool threw = false;
+    try
+    {
+        (void)shard::connect_tcp({"192.0.2.1", 9}, 1, 1);
+    }
+    catch (const shard::WorkerUnavailable &)
+    {
+        threw = true;
+    }
+    catch (const std::exception &)
+    {
+        threw = true;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(threw);
+    CHECK(elapsed < std::chrono::seconds{5});
+}
+
 } // namespace
 
 int main()
@@ -129,6 +151,7 @@ int main()
         test_mock_worker_response();
         test_worker_error_propagation();
         test_connection_failure();
+        test_connect_timeout_is_bounded();
     }
     catch (const std::exception &error)
     {

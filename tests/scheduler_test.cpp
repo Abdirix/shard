@@ -3,6 +3,7 @@
 #include "coordinator/scheduler.hpp"
 
 #include <condition_variable>
+#include <atomic>
 #include <exception>
 #include <iostream>
 #include <mutex>
@@ -117,12 +118,141 @@ void test_failure_classification()
     CHECK(transport_scheduler.jobs().front().detail.find("transport error") != std::string::npos);
 }
 
+void test_retry_on_worker_unavailable()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+    (void)registry.register_worker({"worker-two", "two", {"127.0.0.1", 9002}});
+
+    std::atomic<int> attempts{0};
+    shard::InferenceScheduler scheduler(
+        registry,
+        [&](const shard::WorkerRecord &worker, std::string_view prompt, std::uint32_t)
+            -> std::string
+        {
+            ++attempts;
+            if (worker.identity == "worker-one")
+            {
+                throw shard::WorkerUnavailable("connection refused");
+            }
+            return std::string(prompt);
+        },
+        1,
+        100);
+
+    const std::uint64_t job_id = scheduler.submit("retry", 2);
+    scheduler.wait();
+    const auto jobs = scheduler.jobs();
+    CHECK(job_id == 1);
+    CHECK(attempts.load() == 2);
+    CHECK(jobs.size() == 1);
+    CHECK(jobs[0].status == shard::JobStatus::Succeeded);
+    CHECK(jobs[0].detail == "retry");
+    CHECK(jobs[0].worker == "worker-two");
+    for (const auto &worker : registry.workers())
+    {
+        CHECK(!worker.busy);
+    }
+    CHECK(registry.workers().size() == 2);
+}
+
+void test_retries_disabled()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+    (void)registry.register_worker({"worker-two", "two", {"127.0.0.1", 9002}});
+
+    std::atomic<int> attempts{0};
+    shard::InferenceScheduler scheduler(
+        registry,
+        [&](const shard::WorkerRecord &, std::string_view, std::uint32_t) -> std::string
+        {
+            ++attempts;
+            throw shard::WorkerUnavailable("connection refused");
+        },
+        0,
+        100);
+
+    (void)scheduler.submit("no-retry", 2);
+    scheduler.wait();
+    const auto jobs = scheduler.jobs();
+    CHECK(attempts.load() == 1);
+    CHECK(jobs.size() == 1);
+    CHECK(jobs[0].status == shard::JobStatus::Failed);
+    CHECK(jobs[0].detail.find("retries exhausted") != std::string::npos);
+    // A retryable failure does not remove the worker record.
+    CHECK(registry.workers().size() == 2);
+}
+
+void test_job_history_limit()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+    shard::InferenceScheduler scheduler(
+        registry,
+        [](const shard::WorkerRecord &, std::string_view prompt, std::uint32_t)
+        { return std::string(prompt); },
+        0,
+        2);
+
+    for (int index = 0; index < 5; ++index)
+    {
+        (void)scheduler.submit("job", 1);
+        scheduler.wait();
+    }
+    const auto jobs = scheduler.jobs();
+    CHECK(jobs.size() == 2);
+    CHECK(jobs.front().id == 4);
+    CHECK(jobs.back().id == 5);
+}
+
+void test_running_jobs_are_not_evicted()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+    (void)registry.register_worker({"worker-two", "two", {"127.0.0.1", 9002}});
+
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::condition_variable release;
+    int started = 0;
+    bool released = false;
+    shard::InferenceScheduler scheduler(
+        registry,
+        [&](const shard::WorkerRecord &, std::string_view prompt, std::uint32_t)
+        {
+            std::unique_lock lock(mutex);
+            ++started;
+            ready.notify_all();
+            release.wait(lock, [&] { return released; });
+            return std::string(prompt);
+        },
+        0,
+        1);
+
+    (void)scheduler.submit("first", 1);
+    (void)scheduler.submit("second", 1);
+    {
+        std::unique_lock lock(mutex);
+        ready.wait(lock, [&] { return started == 2; });
+        CHECK(scheduler.jobs().size() == 2);
+        released = true;
+    }
+    release.notify_all();
+    scheduler.wait();
+    CHECK(scheduler.jobs().size() == 1);
+}
+
 } // namespace
 
 int main()
 {
     test_parallel_round_robin_and_busy_rejection();
     test_failure_classification();
+    test_retry_on_worker_unavailable();
+    test_retries_disabled();
+    test_job_history_limit();
+    test_running_jobs_are_not_evicted();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";

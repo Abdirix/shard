@@ -2,6 +2,8 @@
 
 #include "coordinator/registry.hpp"
 
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -37,7 +39,10 @@ public:
     using Callback =
         std::function<std::string(const WorkerRecord &, std::string_view, std::uint32_t)>;
 
-    InferenceScheduler(WorkerRegistry &registry, Callback callback);
+    InferenceScheduler(WorkerRegistry &registry,
+                       Callback callback,
+                       std::size_t retries = 1,
+                       std::size_t job_history_limit = 1000);
     ~InferenceScheduler();
 
     InferenceScheduler(const InferenceScheduler &) = delete;
@@ -52,12 +57,18 @@ private:
              WorkerRecord worker,
              std::string prompt,
              std::uint32_t max_tokens) noexcept;
+    void finish_job(std::uint64_t job_id, JobStatus status, std::string detail) noexcept;
+    void set_job_worker(std::uint64_t job_id, std::string_view worker);
+    void evict_history_locked();
 
     WorkerRegistry &registry_;
     Callback callback_;
+    std::size_t retries_;
+    std::size_t job_history_limit_;
     mutable std::mutex mutex_;
+    std::condition_variable idle_;
     std::map<std::uint64_t, JobSnapshot> jobs_;
-    std::vector<std::thread> threads_;
+    std::size_t active_jobs_ = 0;
     std::uint64_t next_job_id_ = 1;
 };
 

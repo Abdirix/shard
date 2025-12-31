@@ -1,8 +1,10 @@
 #include "coordinator/registry.hpp"
 
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <string_view>
+#include <thread>
 
 namespace
 {
@@ -59,11 +61,44 @@ void test_registration_lifecycle()
     CHECK(registry.workers().empty());
 }
 
+void test_last_seen_and_lease_pruning()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "fingerprint-a", {"10.0.0.2", 9001}});
+    const auto fresh = registry.first_worker();
+    CHECK(fresh.has_value());
+    CHECK(shard::worker_age(*fresh) <= std::chrono::seconds{1});
+
+    // A disabled lease never removes anything.
+    CHECK(registry.prune_expired(std::chrono::seconds{0}).empty());
+    CHECK(registry.prune_expired(std::chrono::seconds{-5}).empty());
+    CHECK(registry.workers().size() == 1);
+
+    // A fresh worker survives a lease that has not elapsed.
+    CHECK(registry.prune_expired(std::chrono::seconds{60}).empty());
+    CHECK(registry.workers().size() == 1);
+
+    // A heartbeat refresh pushes last_seen forward.
+    std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+    CHECK(registry.register_worker({"worker-one", "fingerprint-a", {"10.0.0.3", 9002}}) ==
+          shard::RegistrationResult::Refreshed);
+    CHECK(registry.prune_expired(std::chrono::seconds{1}).empty());
+    CHECK(registry.workers().size() == 1);
+
+    // Without a refresh the same worker becomes stale and is pruned.
+    std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+    const auto removed = registry.prune_expired(std::chrono::seconds{1});
+    CHECK(removed.size() == 1);
+    CHECK(removed.front().identity == "worker-one");
+    CHECK(registry.workers().empty());
+}
+
 } // namespace
 
 int main()
 {
     test_registration_lifecycle();
+    test_last_seen_and_lease_pruning();
     if (failures != 0)
     {
         std::cerr << failures << " registry test(s) failed\n";

@@ -3,8 +3,10 @@
 #include "common/network.hpp"
 #include "common/protocol.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace shard
@@ -24,12 +26,22 @@ std::string_view job_status_name(JobStatus status)
     return "unknown";
 }
 
-InferenceScheduler::InferenceScheduler(WorkerRegistry &registry, Callback callback)
-    : registry_(registry), callback_(std::move(callback))
+InferenceScheduler::InferenceScheduler(WorkerRegistry &registry,
+                                       Callback callback,
+                                       std::size_t retries,
+                                       std::size_t job_history_limit)
+    : registry_(registry),
+      callback_(std::move(callback)),
+      retries_(retries),
+      job_history_limit_(job_history_limit)
 {
     if (!callback_)
     {
         throw std::invalid_argument("inference scheduler requires a callback");
+    }
+    if (job_history_limit_ == 0)
+    {
+        throw std::invalid_argument("job history limit must be positive");
     }
 }
 
@@ -62,15 +74,20 @@ std::uint64_t InferenceScheduler::submit(std::string prompt, std::uint32_t max_t
     const std::uint64_t job_id = next_job_id_++;
     jobs_.emplace(job_id,
                   JobSnapshot{job_id, worker->identity, JobStatus::Running, "inference running"});
+    evict_history_locked();
+    ++active_jobs_;
     try
     {
-        threads_.emplace_back(
+        std::thread thread(
             &InferenceScheduler::run, this, job_id, *worker, std::move(prompt), max_tokens);
+        thread.detach();
     }
     catch (...)
     {
+        --active_jobs_;
         jobs_.erase(job_id);
         registry_.release_worker(worker->identity, worker->fingerprint);
+        idle_.notify_all();
         throw;
     }
     return job_id;
@@ -91,18 +108,54 @@ std::vector<JobSnapshot> InferenceScheduler::jobs() const
 
 void InferenceScheduler::wait()
 {
-    std::vector<std::thread> threads;
+    std::unique_lock lock(mutex_);
+    idle_.wait(lock, [this] { return active_jobs_ == 0; });
+}
+
+void InferenceScheduler::evict_history_locked()
+{
+    while (jobs_.size() > job_history_limit_)
+    {
+        const auto oldest = std::find_if(
+            jobs_.begin(), jobs_.end(), [](const auto &entry)
+            { return entry.second.status != JobStatus::Running; });
+        if (oldest == jobs_.end())
+        {
+            return;
+        }
+        jobs_.erase(oldest);
+    }
+}
+
+void InferenceScheduler::set_job_worker(std::uint64_t job_id, std::string_view worker)
+{
+    std::lock_guard lock(mutex_);
+    const auto job = jobs_.find(job_id);
+    if (job != jobs_.end())
+    {
+        job->second.worker = worker;
+    }
+}
+
+void InferenceScheduler::finish_job(std::uint64_t job_id,
+                                     JobStatus status,
+                                     std::string detail) noexcept
+{
     {
         std::lock_guard lock(mutex_);
-        threads.swap(threads_);
-    }
-    for (std::thread &thread : threads)
-    {
-        if (thread.joinable())
+        const auto job = jobs_.find(job_id);
+        if (job != jobs_.end())
         {
-            thread.join();
+            job->second.status = status;
+            job->second.detail = std::move(detail);
         }
+        if (active_jobs_ > 0)
+        {
+            --active_jobs_;
+        }
+        evict_history_locked();
     }
+    idle_.notify_all();
 }
 
 void InferenceScheduler::run(std::uint64_t job_id,
@@ -112,44 +165,71 @@ void InferenceScheduler::run(std::uint64_t job_id,
 {
     JobStatus status = JobStatus::Succeeded;
     std::string detail;
-    bool remove_worker = false;
     try
     {
-        detail = callback_(worker, prompt, max_tokens);
-    }
-    catch (const RemoteWorkerError &error)
-    {
-        status = JobStatus::Failed;
-        detail = "worker error: " + std::string(error.what());
-    }
-    catch (const std::exception &error)
-    {
-        status = JobStatus::Failed;
-        detail = "transport error: " + std::string(error.what());
-        remove_worker = true;
+        std::size_t attempt = 0;
+        while (true)
+        {
+            try
+            {
+                detail = callback_(worker, prompt, max_tokens);
+                registry_.release_worker(worker.identity, worker.fingerprint);
+                break;
+            }
+            catch (const WorkerUnavailable &error)
+            {
+                registry_.release_worker(worker.identity, worker.fingerprint);
+                if (attempt >= retries_)
+                {
+                    status = JobStatus::Failed;
+                    detail = "worker unavailable, retries exhausted: " + std::string(error.what());
+                    break;
+                }
+                ++attempt;
+                auto next = registry_.acquire_worker(worker.identity);
+                if (!next)
+                {
+                    next = registry_.acquire_worker();
+                }
+                if (!next)
+                {
+                    status = JobStatus::Failed;
+                    detail = "worker unavailable, retries exhausted: no ready worker (" +
+                             std::string(error.what()) + ")";
+                    break;
+                }
+                worker = *next;
+                set_job_worker(job_id, worker.identity);
+            }
+            catch (const RemoteWorkerError &error)
+            {
+                registry_.release_worker(worker.identity, worker.fingerprint);
+                status = JobStatus::Failed;
+                detail = "worker error: " + std::string(error.what());
+                break;
+            }
+            catch (const std::exception &error)
+            {
+                registry_.remove(worker.identity, worker.fingerprint);
+                status = JobStatus::Failed;
+                detail = "transport error: " + std::string(error.what());
+                break;
+            }
+            catch (...)
+            {
+                registry_.remove(worker.identity, worker.fingerprint);
+                status = JobStatus::Failed;
+                detail = "transport error: unknown failure";
+                break;
+            }
+        }
     }
     catch (...)
     {
         status = JobStatus::Failed;
         detail = "transport error: unknown failure";
-        remove_worker = true;
     }
-
-    if (remove_worker)
-    {
-        registry_.remove(worker.identity, worker.fingerprint);
-    }
-    else
-    {
-        registry_.release_worker(worker.identity, worker.fingerprint);
-    }
-    std::lock_guard lock(mutex_);
-    const auto job = jobs_.find(job_id);
-    if (job != jobs_.end())
-    {
-        job->second.status = status;
-        job->second.detail = std::move(detail);
-    }
+    finish_job(job_id, status, std::move(detail));
 }
 
 } // namespace shard

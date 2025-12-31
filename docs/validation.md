@@ -29,6 +29,13 @@ not need to match.
 8. Stop one worker during a request. Confirm the job reports a transport error
    and that the worker is removed from `workers`.
 9. Run `quit` with a job active and confirm the coordinator waits for it.
+10. Restart the coordinator while a worker is running. Confirm the worker
+    re-registers within one `--heartbeat` interval and appears as `ready`.
+11. Start the coordinator with `--lease 10`, kill an idle worker, and confirm
+    `workers` removes it after the lease expires.
+12. Start a job against a worker whose host is unreachable and confirm it fails
+    within `--connect-timeout`, then confirm `--retries` moves it to another
+    ready worker.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring

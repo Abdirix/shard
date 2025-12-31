@@ -8,13 +8,34 @@
 #include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <memory>
 #include <netdb.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
 
 namespace shard
 {
+namespace
+{
+
+struct AddrInfoDeleter
+{
+    void operator()(addrinfo *info) const noexcept
+    {
+        if (info != nullptr)
+        {
+            ::freeaddrinfo(info);
+        }
+    }
+};
+
+using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
+
+} // namespace
 
 UniqueFd::~UniqueFd()
 {
@@ -92,23 +113,41 @@ std::string format_endpoint(const Endpoint &endpoint)
 
 UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds)
 {
+    return connect_tcp(endpoint, timeout_seconds, timeout_seconds);
+}
+
+UniqueFd connect_tcp(const Endpoint &endpoint,
+                     int connect_timeout_seconds,
+                     int io_timeout_seconds)
+{
     if (endpoint.host.empty() || endpoint.port == 0)
     {
         throw std::invalid_argument("connection endpoint must contain a host and non-zero port");
     }
+    if (connect_timeout_seconds <= 0 || io_timeout_seconds <= 0)
+    {
+        throw std::invalid_argument("connection and I/O timeouts must be positive");
+    }
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    addrinfo *addresses = nullptr;
+    addrinfo *resolved = nullptr;
     const std::string port = std::to_string(endpoint.port);
-    const int lookup = ::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &addresses);
+    const int lookup = ::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &resolved);
     if (lookup != 0)
     {
-        throw std::runtime_error("could not resolve " + format_endpoint(endpoint) + ": " +
-                                 ::gai_strerror(lookup));
+        throw WorkerUnavailable("could not resolve " + format_endpoint(endpoint) + ": " +
+                                ::gai_strerror(lookup));
     }
-    int last_error = 0;
-    for (const addrinfo *address = addresses; address != nullptr; address = address->ai_next)
+    const AddrInfoPtr addresses(resolved);
+
+    const int max_milliseconds = std::numeric_limits<int>::max();
+    const int connect_milliseconds =
+        connect_timeout_seconds > max_milliseconds / 1000
+            ? max_milliseconds
+            : connect_timeout_seconds * 1000;
+    int last_error = ECONNREFUSED;
+    for (const addrinfo *address = addresses.get(); address != nullptr; address = address->ai_next)
     {
         UniqueFd socket(::socket(address->ai_family, address->ai_socktype, address->ai_protocol));
         if (!socket)
@@ -116,17 +155,72 @@ UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds)
             last_error = errno;
             continue;
         }
-        set_socket_timeouts(socket.get(), timeout_seconds);
-        if (::connect(socket.get(), address->ai_addr, address->ai_addrlen) == 0)
+        const int flags = ::fcntl(socket.get(), F_GETFL, 0);
+        if (flags < 0 || ::fcntl(socket.get(), F_SETFL, flags | O_NONBLOCK) < 0)
         {
-            ::freeaddrinfo(addresses);
-            return socket;
+            last_error = errno;
+            continue;
         }
-        last_error = errno;
+        const int result = ::connect(socket.get(), address->ai_addr, address->ai_addrlen);
+        if (result != 0)
+        {
+            if (errno != EINPROGRESS && errno != EAGAIN && errno != EALREADY && errno != EINTR)
+            {
+                last_error = errno;
+                continue;
+            }
+            pollfd descriptor{socket.get(), POLLOUT, 0};
+            int ready = 0;
+            while (true)
+            {
+                ready = ::poll(&descriptor, 1, connect_milliseconds);
+                if (ready >= 0 || errno != EINTR)
+                {
+                    break;
+                }
+            }
+            if (ready < 0)
+            {
+                last_error = errno;
+                continue;
+            }
+            if (ready == 0)
+            {
+                last_error = ETIMEDOUT;
+                continue;
+            }
+            int connect_error = 0;
+            socklen_t length = sizeof(connect_error);
+            if (::getsockopt(
+                    socket.get(), SOL_SOCKET, SO_ERROR, &connect_error, &length) < 0)
+            {
+                last_error = errno;
+                continue;
+            }
+            if (connect_error != 0)
+            {
+                last_error = connect_error;
+                continue;
+            }
+        }
+        if (::fcntl(socket.get(), F_SETFL, flags & ~O_NONBLOCK) < 0)
+        {
+            last_error = errno;
+            continue;
+        }
+        try
+        {
+            set_socket_timeouts(socket.get(), io_timeout_seconds);
+        }
+        catch (const std::exception &error)
+        {
+            throw WorkerUnavailable(std::string("could not configure connection to ") +
+                                    format_endpoint(endpoint) + ": " + error.what());
+        }
+        return socket;
     }
-    ::freeaddrinfo(addresses);
-    throw std::runtime_error("could not connect to " + format_endpoint(endpoint) + ": " +
-                             std::strerror(last_error));
+    throw WorkerUnavailable("could not connect to " + format_endpoint(endpoint) + ": " +
+                            std::strerror(last_error));
 }
 
 UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog)
@@ -139,16 +233,17 @@ UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog)
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
-    addrinfo *addresses = nullptr;
+    addrinfo *resolved = nullptr;
     const std::string port = std::to_string(endpoint.port);
-    const int lookup = ::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &addresses);
+    const int lookup = ::getaddrinfo(endpoint.host.c_str(), port.c_str(), &hints, &resolved);
     if (lookup != 0)
     {
         throw std::runtime_error("could not resolve " + format_endpoint(endpoint) + ": " +
                                  ::gai_strerror(lookup));
     }
+    const AddrInfoPtr addresses(resolved);
     int last_error = 0;
-    for (const addrinfo *address = addresses; address != nullptr; address = address->ai_next)
+    for (const addrinfo *address = addresses.get(); address != nullptr; address = address->ai_next)
     {
         UniqueFd socket(::socket(address->ai_family, address->ai_socktype, address->ai_protocol));
         if (!socket)
@@ -168,10 +263,8 @@ UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog)
             last_error = errno;
             continue;
         }
-        ::freeaddrinfo(addresses);
         return socket;
     }
-    ::freeaddrinfo(addresses);
     throw std::runtime_error("could not listen on " + format_endpoint(endpoint) + ": " +
                              std::strerror(last_error));
 }
