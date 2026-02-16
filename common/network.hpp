@@ -22,6 +22,14 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// A peer could not be reached before an inference request was written. Unlike
+// RemoteWorkerError, this failure is safe to retry on another worker.
+class WorkerUnavailable : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class UniqueFd
 {
 public:
@@ -54,6 +62,9 @@ private:
 [[nodiscard]] Endpoint parse_endpoint(std::string_view endpoint);
 [[nodiscard]] std::string format_endpoint(const Endpoint &endpoint);
 [[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds);
+[[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint,
+                                   int connect_timeout_seconds,
+                                   int io_timeout_seconds);
 [[nodiscard]] UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog = 8);
 [[nodiscard]] std::uint16_t listener_port(int fd);
 [[nodiscard]] std::string peer_host(int fd);

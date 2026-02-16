@@ -39,8 +39,18 @@ struct Options
     std::uint32_t context_size = 2048;
     int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
     int timeout_seconds = 300;
+    int heartbeat_seconds = 30;
     bool once = false;
 };
+
+bool sleep_stoppable(std::chrono::seconds duration)
+{
+    for (std::chrono::seconds elapsed{0}; elapsed < duration && !stop_requested; ++elapsed)
+    {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    return !stop_requested;
+}
 
 unsigned long parse_number(std::string_view text, std::string_view name)
 {
@@ -66,7 +76,7 @@ unsigned long parse_number(std::string_view text, std::string_view name)
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
         << " --model FILE.gguf --coordinator HOST:PORT [--listen HOST:PORT]"
-           " [--context TOKENS] [--threads N]"
+           " [--context TOKENS] [--threads N] [--heartbeat SECONDS]"
            " [--timeout SECONDS] [--once] --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
@@ -120,6 +130,15 @@ Options parse_options(int argc, char **argv)
                 throw std::invalid_argument("threads must be a positive integer");
             }
             options.threads = static_cast<int>(parsed);
+        }
+        else if (argument == "--heartbeat")
+        {
+            const auto parsed = parse_number(value, "heartbeat");
+            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
+            {
+                throw std::invalid_argument("heartbeat must be a positive number of seconds");
+            }
+            options.heartbeat_seconds = static_cast<int>(parsed);
         }
         else if (argument == "--timeout")
         {
@@ -230,6 +249,36 @@ bool register_with_coordinator(const Options &options,
     return false;
 }
 
+void heartbeat_loop(const Options &options,
+                    std::uint16_t callback_port,
+                    const shard::TlsContext &tls)
+{
+    while (!stop_requested)
+    {
+        if (!sleep_stoppable(std::chrono::seconds(options.heartbeat_seconds)))
+        {
+            return;
+        }
+        try
+        {
+            shard::UniqueFd socket =
+                shard::connect_tcp(options.coordinator, options.timeout_seconds);
+            shard::TlsStream stream = tls.connect(socket.get(), "shard-coordinator");
+            shard::send_message(stream, shard::make_worker_registration(callback_port));
+            const shard::Message response = shard::receive_message(stream);
+            if (response.type == shard::MessageType::Error)
+            {
+                throw std::runtime_error(shard::parse_text_message(response));
+            }
+            shard::parse_registration_ack(response);
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[WARN] Heartbeat failed: " << error.what() << '\n';
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -252,11 +301,14 @@ int main(int argc, char **argv)
         shard::TlsContext registration_tls(shard::TlsRole::Client, options.tls);
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
         std::cout << "[INFO] Listening on " << shard::format_endpoint(options.listen) << '\n';
-        if (!register_with_coordinator(
-                options, shard::listener_port(listener.get()), registration_tls))
+        const std::uint16_t callback_port = shard::listener_port(listener.get());
+        if (!register_with_coordinator(options, callback_port, registration_tls))
         {
             return 0;
         }
+        std::thread heartbeat_thread(
+            [&options, callback_port, &registration_tls]
+            { heartbeat_loop(options, callback_port, registration_tls); });
 
         do
         {
@@ -287,6 +339,11 @@ int main(int argc, char **argv)
                 break;
             }
         } while (!stop_requested);
+        stop_requested = 1;
+        if (heartbeat_thread.joinable())
+        {
+            heartbeat_thread.join();
+        }
         return 0;
     }
     catch (const std::exception &error)

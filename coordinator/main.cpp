@@ -6,6 +6,8 @@
 #include "coordinator/scheduler.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,15 +31,32 @@ struct Options
     shard::Endpoint listen{"0.0.0.0", 9000};
     shard::TlsCredentials tls;
     int timeout_seconds = 300;
+    int connect_timeout_seconds = 10;
+    int lease_seconds = 0;
+    int retries = 1;
+    std::size_t job_history = 1000;
 };
 
 std::mutex output_mutex;
+
+void sleep_stoppable(std::chrono::milliseconds duration, const std::atomic_bool &stop)
+{
+    constexpr auto step = std::chrono::milliseconds(100);
+    for (auto elapsed = std::chrono::milliseconds{0}; elapsed < duration && !stop.load();
+         elapsed += step)
+    {
+        const auto remaining = duration - elapsed;
+        std::this_thread::sleep_for(remaining < step ? remaining : step);
+    }
+}
 
 [[noreturn]] void usage(const char *program, int status)
 {
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
-        << " [--listen HOST:PORT] [--timeout SECONDS] --cert FILE --key FILE --ca FILE\n";
+        << " [--listen HOST:PORT] [--timeout SECONDS] [--connect-timeout SECONDS]"
+           " [--lease SECONDS] [--retries N] [--job-history N]"
+           " --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
 
@@ -87,6 +106,42 @@ Options parse_options(int argc, char **argv)
                 throw std::invalid_argument("timeout must be a positive number of seconds");
             }
             options.timeout_seconds = static_cast<int>(parsed);
+        }
+        else if (argument == "--connect-timeout")
+        {
+            const auto parsed = parse_number(value, "connect timeout");
+            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
+            {
+                throw std::invalid_argument("connect timeout must be a positive number of seconds");
+            }
+            options.connect_timeout_seconds = static_cast<int>(parsed);
+        }
+        else if (argument == "--lease")
+        {
+            const auto parsed = parse_number(value, "lease");
+            if (parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
+            {
+                throw std::invalid_argument("lease is too large");
+            }
+            options.lease_seconds = static_cast<int>(parsed);
+        }
+        else if (argument == "--retries")
+        {
+            const auto parsed = parse_number(value, "retries");
+            if (parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
+            {
+                throw std::invalid_argument("retries is too large");
+            }
+            options.retries = static_cast<int>(parsed);
+        }
+        else if (argument == "--job-history")
+        {
+            const auto parsed = parse_number(value, "job history");
+            if (parsed == 0)
+            {
+                throw std::invalid_argument("job history must be a positive number");
+            }
+            options.job_history = static_cast<std::size_t>(parsed);
         }
         else if (argument == "--cert")
         {
@@ -152,6 +207,52 @@ void registration_loop(int listener_fd,
     }
 }
 
+void maintenance_loop(shard::WorkerRegistry &registry,
+                      std::chrono::seconds lease,
+                      std::atomic_bool &stop)
+{
+    constexpr auto check_interval = std::chrono::milliseconds(500);
+    while (!stop.load())
+    {
+        sleep_stoppable(check_interval, stop);
+        if (stop.load())
+        {
+            return;
+        }
+        for (const auto &worker : registry.prune_expired(lease))
+        {
+            std::lock_guard lock(output_mutex);
+            std::cout << "\n[INFO] Pruned stale worker " << worker.identity << '\n';
+        }
+    }
+}
+
+// Only pre-request work is wrapped here. Once the inference request has been
+// written, failures stay as their original error types and are not retried.
+shard::TlsStream connect_worker(const shard::WorkerRecord &worker,
+                                const shard::TlsContext &tls,
+                                int connect_timeout_seconds,
+                                int io_timeout_seconds)
+{
+    try
+    {
+        shard::UniqueFd socket =
+            shard::connect_tcp(worker.endpoint, connect_timeout_seconds, io_timeout_seconds);
+        shard::TlsStream stream = tls.connect(socket.get());
+        stream.verify_peer_fingerprint(worker.fingerprint);
+        return stream;
+    }
+    catch (const shard::WorkerUnavailable &)
+    {
+        throw;
+    }
+    catch (const std::exception &error)
+    {
+        throw shard::WorkerUnavailable("worker " + worker.identity + " unavailable: " +
+                                       error.what());
+    }
+}
+
 void print_help()
 {
     std::cout << "Commands:\n"
@@ -173,7 +274,8 @@ void list_workers(const shard::WorkerRegistry &registry)
     for (const auto &worker : workers)
     {
         std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << "  "
-                  << (worker.busy ? "busy" : "ready") << '\n';
+                  << (worker.busy ? "busy" : "ready") << "  age "
+                  << shard::worker_age(worker).count() << "s\n";
     }
 }
 
@@ -275,12 +377,14 @@ int main(int argc, char **argv)
                 std::string_view prompt,
                 std::uint32_t max_tokens)
             {
-                shard::UniqueFd socket =
-                    shard::connect_tcp(worker.endpoint, options.timeout_seconds);
-                shard::TlsStream stream = callback_tls.connect(socket.get());
-                stream.verify_peer_fingerprint(worker.fingerprint);
+                shard::TlsStream stream = connect_worker(worker,
+                                                        callback_tls,
+                                                        options.connect_timeout_seconds,
+                                                        options.timeout_seconds);
                 return shard::infer_remote(stream, prompt, max_tokens);
-            });
+            },
+            static_cast<std::size_t>(options.retries),
+            options.job_history);
         std::atomic_bool stop = false;
         std::thread registration_thread(registration_loop,
                                         listener.get(),
@@ -288,24 +392,44 @@ int main(int argc, char **argv)
                                         std::ref(registry),
                                         std::ref(stop),
                                         options.timeout_seconds);
+        std::thread maintenance_thread;
+        if (options.lease_seconds > 0)
+        {
+            maintenance_thread = std::thread(maintenance_loop,
+                                             std::ref(registry),
+                                             std::chrono::seconds(options.lease_seconds),
+                                             std::ref(stop));
+        }
+        const auto shutdown = [&]()
+        {
+            stop.store(true);
+            ::shutdown(listener.get(), SHUT_RDWR);
+            if (registration_thread.joinable())
+            {
+                registration_thread.join();
+            }
+            if (maintenance_thread.joinable())
+            {
+                maintenance_thread.join();
+            }
+            scheduler.wait();
+        };
         std::cout << "[INFO] Listening for workers on " << shard::format_endpoint(options.listen)
                   << '\n';
+        if (options.lease_seconds > 0)
+        {
+            std::cout << "[INFO] Pruning workers idle for " << options.lease_seconds << "s\n";
+        }
         try
         {
             run_console(registry, scheduler);
         }
         catch (...)
         {
-            stop.store(true);
-            ::shutdown(listener.get(), SHUT_RDWR);
-            registration_thread.join();
-            scheduler.wait();
+            shutdown();
             throw;
         }
-        stop.store(true);
-        ::shutdown(listener.get(), SHUT_RDWR);
-        registration_thread.join();
-        scheduler.wait();
+        shutdown();
         return 0;
     }
     catch (const std::exception &error)
