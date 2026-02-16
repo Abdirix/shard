@@ -10,9 +10,27 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 
 namespace
 {
+
+struct SocketPair
+{
+    int value[2] = {-1, -1};
+    SocketPair()
+    {
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, value) != 0)
+        {
+            throw std::runtime_error("socketpair failed");
+        }
+    }
+    ~SocketPair()
+    {
+        ::close(value[0]);
+        ::close(value[1]);
+    }
+};
 
 int failures = 0;
 
@@ -141,6 +159,93 @@ void test_connect_timeout_is_bounded()
     CHECK(elapsed < std::chrono::seconds{5});
 }
 
+void test_streaming_round_trip()
+{
+    SocketPair sockets;
+    std::string seen_prompt;
+    std::thread worker(
+        [&]
+        {
+            const shard::StreamRequest request =
+                shard::parse_infer_stream(shard::receive_message(sockets.value[1]));
+            seen_prompt = request.prompt;
+            shard::send_message(
+                sockets.value[1],
+                shard::make_infer_chunk({request.request_id, 0, false, false, "Hel"}));
+            shard::send_message(
+                sockets.value[1],
+                shard::make_infer_chunk({request.request_id, 1, false, false, "lo"}));
+            shard::send_message(sockets.value[1],
+                                shard::make_infer_chunk({request.request_id, 2, true, false, "!"}));
+        });
+
+    std::string streamed;
+    shard::SocketStream stream(sockets.value[0]);
+    shard::StreamResult result = shard::infer_remote_stream(
+        stream,
+        "stream prompt",
+        4,
+        {42, [&](std::string_view chunk) { streamed.append(chunk); }, {}});
+    worker.join();
+
+    CHECK(seen_prompt == "stream prompt");
+    CHECK(result.text == "Hello!");
+    CHECK(streamed == "Hello!");
+    CHECK(!result.cancelled);
+}
+
+void test_streaming_sequence_and_cancel()
+{
+    {
+        SocketPair sockets;
+        std::thread worker(
+            [&]
+            {
+                const shard::StreamRequest request =
+                    shard::parse_infer_stream(shard::receive_message(sockets.value[1]));
+                shard::send_message(
+                    sockets.value[1],
+                    shard::make_infer_chunk({request.request_id, 5, true, false, "gap"}));
+            });
+        shard::SocketStream stream(sockets.value[0]);
+        expect_error([&] { (void)shard::infer_remote_stream(stream, "prompt", 1, {42, {}, {}}); },
+                     "out of order");
+        worker.join();
+    }
+    {
+        SocketPair sockets;
+        std::thread worker(
+            [&]
+            {
+                const shard::StreamRequest request =
+                    shard::parse_infer_stream(shard::receive_message(sockets.value[1]));
+                shard::send_message(
+                    sockets.value[1],
+                    shard::make_infer_chunk({request.request_id, 0, true, true, ""}));
+            });
+        shard::SocketStream stream(sockets.value[0]);
+        const shard::StreamResult result =
+            shard::infer_remote_stream(stream, "prompt", 1, {42, {}, {}});
+        CHECK(result.cancelled);
+        worker.join();
+    }
+    {
+        SocketPair sockets;
+        std::thread worker([&] { (void)shard::receive_message(sockets.value[1]); });
+        shard::SocketStream stream(sockets.value[0]);
+        try
+        {
+            (void)shard::infer_remote_stream(stream, "prompt", 1, {42, {}, [] { return true; }});
+            CHECK(false);
+        }
+        catch (const shard::StreamCancelled &)
+        {
+            CHECK(true);
+        }
+        worker.join();
+    }
+}
+
 } // namespace
 
 int main()
@@ -152,6 +257,8 @@ int main()
         test_worker_error_propagation();
         test_connection_failure();
         test_connect_timeout_is_bounded();
+        test_streaming_round_trip();
+        test_streaming_sequence_and_cancel();
     }
     catch (const std::exception &error)
     {

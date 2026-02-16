@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -9,6 +10,32 @@ namespace shard
 {
 
 class ByteStream;
+
+using ChunkSink = std::function<void(std::string_view)>;
+using CancelCheck = std::function<bool()>;
+
+// Streaming callbacks for one inference request.
+struct StreamHooks
+{
+    std::uint32_t request_id = 0;
+    ChunkSink on_chunk;
+    CancelCheck cancel_requested;
+};
+
+// Raised locally when the caller asked to stop a stream. Not a worker fault.
+class StreamCancelled : public std::runtime_error
+{
+public:
+    StreamCancelled() : std::runtime_error("stream cancelled")
+    {
+    }
+};
+
+struct StreamResult
+{
+    std::string text;
+    bool cancelled = false;
+};
 
 struct Endpoint
 {
@@ -62,9 +89,8 @@ private:
 [[nodiscard]] Endpoint parse_endpoint(std::string_view endpoint);
 [[nodiscard]] std::string format_endpoint(const Endpoint &endpoint);
 [[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds);
-[[nodiscard]] UniqueFd connect_tcp(const Endpoint &endpoint,
-                                   int connect_timeout_seconds,
-                                   int io_timeout_seconds);
+[[nodiscard]] UniqueFd
+connect_tcp(const Endpoint &endpoint, int connect_timeout_seconds, int io_timeout_seconds);
 [[nodiscard]] UniqueFd create_tcp_listener(const Endpoint &endpoint, int backlog = 8);
 [[nodiscard]] std::uint16_t listener_port(int fd);
 [[nodiscard]] std::string peer_host(int fd);
@@ -74,5 +100,12 @@ infer_remote(ByteStream &stream, std::string_view prompt, std::uint32_t max_toke
                                        std::string_view prompt,
                                        std::uint32_t max_tokens,
                                        int timeout_seconds);
+// Streams one request. Chunks are validated for request id and sequence; a
+// cancelled chunk ends the stream normally with StreamResult::cancelled set.
+[[nodiscard]] StreamResult infer_remote_stream(ByteStream &stream,
+                                               std::string_view prompt,
+                                               std::uint32_t max_tokens,
+                                               const StreamHooks &hooks);
+void cancel_remote(ByteStream &stream, std::uint32_t request_id);
 
 } // namespace shard

@@ -116,9 +116,7 @@ UniqueFd connect_tcp(const Endpoint &endpoint, int timeout_seconds)
     return connect_tcp(endpoint, timeout_seconds, timeout_seconds);
 }
 
-UniqueFd connect_tcp(const Endpoint &endpoint,
-                     int connect_timeout_seconds,
-                     int io_timeout_seconds)
+UniqueFd connect_tcp(const Endpoint &endpoint, int connect_timeout_seconds, int io_timeout_seconds)
 {
     if (endpoint.host.empty() || endpoint.port == 0)
     {
@@ -142,10 +140,9 @@ UniqueFd connect_tcp(const Endpoint &endpoint,
     const AddrInfoPtr addresses(resolved);
 
     const int max_milliseconds = std::numeric_limits<int>::max();
-    const int connect_milliseconds =
-        connect_timeout_seconds > max_milliseconds / 1000
-            ? max_milliseconds
-            : connect_timeout_seconds * 1000;
+    const int connect_milliseconds = connect_timeout_seconds > max_milliseconds / 1000
+                                         ? max_milliseconds
+                                         : connect_timeout_seconds * 1000;
     int last_error = ECONNREFUSED;
     for (const addrinfo *address = addresses.get(); address != nullptr; address = address->ai_next)
     {
@@ -191,8 +188,7 @@ UniqueFd connect_tcp(const Endpoint &endpoint,
             }
             int connect_error = 0;
             socklen_t length = sizeof(connect_error);
-            if (::getsockopt(
-                    socket.get(), SOL_SOCKET, SO_ERROR, &connect_error, &length) < 0)
+            if (::getsockopt(socket.get(), SOL_SOCKET, SO_ERROR, &connect_error, &length) < 0)
             {
                 last_error = errno;
                 continue;
@@ -335,6 +331,68 @@ std::string infer_remote(ByteStream &stream, std::string_view prompt, std::uint3
         throw ProtocolError("worker returned an unexpected message type");
     }
     return parse_text_message(response);
+}
+
+StreamResult infer_remote_stream(ByteStream &stream,
+                                 std::string_view prompt,
+                                 std::uint32_t max_tokens,
+                                 const StreamHooks &hooks)
+{
+    if (hooks.request_id == 0)
+    {
+        throw std::invalid_argument("stream request id must be non-zero");
+    }
+    send_message(stream, make_infer_stream(prompt, max_tokens, hooks.request_id));
+    StreamResult result;
+    std::uint32_t expected_sequence = 0;
+    while (true)
+    {
+        if (hooks.cancel_requested && hooks.cancel_requested())
+        {
+            throw StreamCancelled();
+        }
+        const Message response = receive_message(stream);
+        if (response.type == MessageType::Error)
+        {
+            throw RemoteWorkerError(parse_text_message(response));
+        }
+        const StreamChunk chunk = parse_infer_chunk(response);
+        if (chunk.request_id != hooks.request_id)
+        {
+            throw ProtocolError("stream chunk belongs to a different request");
+        }
+        if (chunk.sequence != expected_sequence)
+        {
+            throw ProtocolError("stream chunk sequence is out of order");
+        }
+        ++expected_sequence;
+        if (!chunk.text.empty())
+        {
+            if (result.text.size() + chunk.text.size() > kMaxPayloadSize)
+            {
+                throw ProtocolError("streamed response exceeds the 1 MiB payload limit");
+            }
+            result.text.append(chunk.text);
+            if (hooks.on_chunk)
+            {
+                hooks.on_chunk(chunk.text);
+            }
+        }
+        if (chunk.cancelled)
+        {
+            result.cancelled = true;
+            return result;
+        }
+        if (chunk.final)
+        {
+            return result;
+        }
+    }
+}
+
+void cancel_remote(ByteStream &stream, std::uint32_t request_id)
+{
+    send_message(stream, make_cancel_request(request_id));
 }
 
 } // namespace shard
