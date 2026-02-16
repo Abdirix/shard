@@ -12,6 +12,29 @@
 
 namespace shard
 {
+namespace
+{
+
+// Largest prefix of text that ends on a complete UTF-8 code point. Token
+// pieces may split a multi-byte character, so chunks must wait for the rest.
+std::size_t complete_utf8_prefix(std::string_view text)
+{
+    if (is_valid_utf8(text))
+    {
+        return text.size();
+    }
+    for (std::size_t trim = 1; trim <= 3 && trim < text.size(); ++trim)
+    {
+        const std::string_view candidate = text.substr(0, text.size() - trim);
+        if (is_valid_utf8(candidate))
+        {
+            return candidate.size();
+        }
+    }
+    return 0;
+}
+
+} // namespace
 
 InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_size, int threads)
 {
@@ -89,7 +112,10 @@ std::uint32_t InferenceEngine::context_size() const noexcept
     return context_ == nullptr ? 0U : llama_n_ctx(context_);
 }
 
-std::string InferenceEngine::generate(std::string_view prompt, std::uint32_t max_tokens)
+std::string InferenceEngine::generate(std::string_view prompt,
+                                      std::uint32_t max_tokens,
+                                      const TokenCallback &on_piece,
+                                      const CancelCheck &cancelled)
 {
     if (prompt.empty() || !is_valid_utf8(prompt))
     {
@@ -162,8 +188,13 @@ std::string InferenceEngine::generate(std::string_view prompt, std::uint32_t max
     }
 
     std::string output;
+    std::size_t emitted = 0;
     for (std::uint32_t index = 0; index < max_tokens; ++index)
     {
+        if (cancelled && cancelled())
+        {
+            throw GenerationCancelled();
+        }
         const int decode_result = llama_decode(context_, batch);
         if (decode_result != 0)
         {
@@ -198,11 +229,24 @@ std::string InferenceEngine::generate(std::string_view prompt, std::uint32_t max
         {
             throw std::runtime_error("generated response exceeds the 1 MiB payload limit");
         }
+        if (on_piece)
+        {
+            const std::size_t complete = complete_utf8_prefix(output);
+            if (complete > emitted)
+            {
+                on_piece(std::string_view(output).substr(emitted, complete - emitted));
+                emitted = complete;
+            }
+        }
         batch = llama_batch_get_one(&generated_token, 1);
     }
     if (!is_valid_utf8(output))
     {
         throw std::runtime_error("model generated invalid UTF-8 output");
+    }
+    if (on_piece && emitted < output.size())
+    {
+        on_piece(std::string_view(output).substr(emitted));
     }
     return output;
 }

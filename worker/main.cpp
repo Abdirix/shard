@@ -4,6 +4,7 @@
 #include "worker/inference.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
@@ -13,12 +14,15 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace
 {
@@ -182,6 +186,56 @@ Options parse_options(int argc, char **argv)
     return options;
 }
 
+std::string model_display_name(const std::string &path)
+{
+    const std::size_t slash = path.find_last_of('/');
+    const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (name.size() > shard::kMaxModelNameLength)
+    {
+        return name.substr(0, shard::kMaxModelNameLength);
+    }
+    return name;
+}
+
+// Cancel requests arrive on a second connection while a stream is generating,
+// so the generation thread only reads this shared set between tokens.
+class CancelRegistry
+{
+public:
+    void request(std::uint32_t request_id)
+    {
+        std::lock_guard lock(mutex_);
+        cancelled_.insert(request_id);
+    }
+
+    [[nodiscard]] bool contains(std::uint32_t request_id)
+    {
+        std::lock_guard lock(mutex_);
+        return cancelled_.count(request_id) != 0;
+    }
+
+    void clear(std::uint32_t request_id)
+    {
+        std::lock_guard lock(mutex_);
+        cancelled_.erase(request_id);
+    }
+
+private:
+    std::mutex mutex_;
+    std::set<std::uint32_t> cancelled_;
+};
+
+struct WorkerState
+{
+    explicit WorkerState(shard::InferenceEngine &inference_engine) : engine(inference_engine)
+    {
+    }
+
+    shard::InferenceEngine &engine;
+    std::mutex inference_mutex;
+    CancelRegistry cancels;
+};
+
 void send_error(shard::ByteStream &stream, std::string message) noexcept
 {
     try
@@ -197,13 +251,53 @@ void send_error(shard::ByteStream &stream, std::string message) noexcept
     }
 }
 
-void serve_connection(shard::ByteStream &stream, shard::InferenceEngine &engine)
+void serve_stream(shard::ByteStream &stream,
+                  WorkerState &state,
+                  const shard::StreamRequest &request)
+{
+    std::lock_guard inference_lock(state.inference_mutex);
+    std::uint32_t sequence = 0;
+    const auto send_chunk = [&](std::string_view text, bool final, bool cancelled)
+    {
+        shard::send_message(
+            stream,
+            shard::make_infer_chunk(
+                {request.request_id, sequence++, final, cancelled, std::string(text)}));
+    };
+    try
+    {
+        (void)state.engine.generate(
+            request.prompt,
+            request.max_tokens,
+            [&](std::string_view piece) { send_chunk(piece, false, false); },
+            [&] { return state.cancels.contains(request.request_id); });
+        send_chunk({}, true, false);
+    }
+    catch (const shard::GenerationCancelled &)
+    {
+        send_chunk({}, true, true);
+    }
+    state.cancels.clear(request.request_id);
+}
+
+void serve_connection(shard::ByteStream &stream, WorkerState &state)
 {
     try
     {
         const shard::Message message = shard::receive_message(stream);
+        if (message.type == shard::MessageType::CancelRequest)
+        {
+            state.cancels.request(shard::parse_cancel_request(message));
+            return;
+        }
+        if (message.type == shard::MessageType::InferStream)
+        {
+            serve_stream(stream, state, shard::parse_infer_stream(message));
+            return;
+        }
         const shard::InferRequest request = shard::parse_infer_request(message);
-        const std::string output = engine.generate(request.prompt, request.max_tokens);
+        std::lock_guard inference_lock(state.inference_mutex);
+        const std::string output = state.engine.generate(request.prompt, request.max_tokens);
         shard::send_message(stream,
                             shard::make_text_message(shard::MessageType::InferResponse, output));
     }
@@ -214,8 +308,22 @@ void serve_connection(shard::ByteStream &stream, shard::InferenceEngine &engine)
     }
 }
 
+shard::Message registration_message(const Options &options,
+                                    std::uint16_t callback_port,
+                                    const shard::InferenceEngine &engine)
+{
+    shard::WorkerCapabilities capabilities;
+    capabilities.protocol_version = shard::kProtocolVersion;
+    capabilities.slots = 1;
+    capabilities.context_size = engine.context_size();
+    capabilities.max_tokens = static_cast<std::uint16_t>(shard::kMaxGenerationTokens);
+    capabilities.streaming = true;
+    capabilities.model = model_display_name(options.model_path);
+    return shard::make_worker_registration(callback_port, capabilities);
+}
+
 bool register_with_coordinator(const Options &options,
-                               std::uint16_t callback_port,
+                               const shard::Message &registration,
                                const shard::TlsContext &tls)
 {
     while (!stop_requested)
@@ -225,7 +333,7 @@ bool register_with_coordinator(const Options &options,
             shard::UniqueFd socket =
                 shard::connect_tcp(options.coordinator, options.timeout_seconds);
             shard::TlsStream stream = tls.connect(socket.get(), "shard-coordinator");
-            shard::send_message(stream, shard::make_worker_registration(callback_port));
+            shard::send_message(stream, registration);
             const shard::Message response = shard::receive_message(stream);
             if (response.type == shard::MessageType::Error)
             {
@@ -250,7 +358,7 @@ bool register_with_coordinator(const Options &options,
 }
 
 void heartbeat_loop(const Options &options,
-                    std::uint16_t callback_port,
+                    const shard::Message &registration,
                     const shard::TlsContext &tls)
 {
     while (!stop_requested)
@@ -264,7 +372,7 @@ void heartbeat_loop(const Options &options,
             shard::UniqueFd socket =
                 shard::connect_tcp(options.coordinator, options.timeout_seconds);
             shard::TlsStream stream = tls.connect(socket.get(), "shard-coordinator");
-            shard::send_message(stream, shard::make_worker_registration(callback_port));
+            shard::send_message(stream, registration);
             const shard::Message response = shard::receive_message(stream);
             if (response.type == shard::MessageType::Error)
             {
@@ -302,13 +410,42 @@ int main(int argc, char **argv)
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
         std::cout << "[INFO] Listening on " << shard::format_endpoint(options.listen) << '\n';
         const std::uint16_t callback_port = shard::listener_port(listener.get());
-        if (!register_with_coordinator(options, callback_port, registration_tls))
+        const shard::Message registration = registration_message(options, callback_port, engine);
+        if (!register_with_coordinator(options, registration, registration_tls))
         {
             return 0;
         }
-        std::thread heartbeat_thread(
-            [&options, callback_port, &registration_tls]
-            { heartbeat_loop(options, callback_port, registration_tls); });
+        std::thread heartbeat_thread([&options, &registration, &registration_tls]
+                                     { heartbeat_loop(options, registration, registration_tls); });
+
+        WorkerState state{engine};
+        std::mutex connections_mutex;
+        std::vector<std::thread> connection_threads;
+        std::mutex active_mutex;
+        std::set<int> active_fds;
+
+        const auto shutdown_connections = [&]()
+        {
+            {
+                std::lock_guard lock(active_mutex);
+                for (const int fd : active_fds)
+                {
+                    ::shutdown(fd, SHUT_RDWR);
+                }
+            }
+            std::vector<std::thread> pending;
+            {
+                std::lock_guard lock(connections_mutex);
+                pending.swap(connection_threads);
+            }
+            for (auto &thread : pending)
+            {
+                if (thread.joinable())
+                {
+                    thread.join();
+                }
+            }
+        };
 
         do
         {
@@ -322,17 +459,31 @@ int main(int argc, char **argv)
                 std::cerr << "[WARN] accept failed: " << std::strerror(errno) << '\n';
                 continue;
             }
-            try
             {
-                shard::set_socket_timeouts(client.get(), options.timeout_seconds);
-                shard::TlsStream stream = callback_tls.accept(client.get());
-                stream.verify_peer_identity("shard-coordinator");
-                serve_connection(stream, engine);
-                std::cout << "[INFO] Inference request completed\n";
+                std::lock_guard lock(active_mutex);
+                active_fds.insert(client.get());
             }
-            catch (const std::exception &error)
             {
-                std::cerr << "[WARN] Request rejected: " << error.what() << '\n';
+                std::lock_guard lock(connections_mutex);
+                connection_threads.emplace_back(
+                    [&, client = std::move(client)]() mutable
+                    {
+                        const int fd = client.get();
+                        try
+                        {
+                            shard::set_socket_timeouts(fd, options.timeout_seconds);
+                            shard::TlsStream stream = callback_tls.accept(fd);
+                            stream.verify_peer_identity("shard-coordinator");
+                            serve_connection(stream, state);
+                            std::cout << "[INFO] Request completed\n";
+                        }
+                        catch (const std::exception &error)
+                        {
+                            std::cerr << "[WARN] Request rejected: " << error.what() << '\n';
+                        }
+                        std::lock_guard lock(active_mutex);
+                        active_fds.erase(fd);
+                    });
             }
             if (options.once)
             {
@@ -340,6 +491,7 @@ int main(int argc, char **argv)
             }
         } while (!stop_requested);
         stop_requested = 1;
+        shutdown_connections();
         if (heartbeat_thread.joinable())
         {
             heartbeat_thread.join();
