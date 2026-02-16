@@ -29,7 +29,30 @@ bool is_known_type(std::uint8_t value)
            value == static_cast<std::uint8_t>(MessageType::InferResponse) ||
            value == static_cast<std::uint8_t>(MessageType::RegisterWorker) ||
            value == static_cast<std::uint8_t>(MessageType::RegisterAck) ||
+           value == static_cast<std::uint8_t>(MessageType::InferStream) ||
+           value == static_cast<std::uint8_t>(MessageType::InferChunk) ||
+           value == static_cast<std::uint8_t>(MessageType::CancelRequest) ||
            value == static_cast<std::uint8_t>(MessageType::Error);
+}
+
+void validate_prompt_and_tokens(std::string_view prompt, std::uint32_t max_tokens)
+{
+    if (prompt.empty())
+    {
+        throw ProtocolError("prompt must not be empty");
+    }
+    if (!is_valid_utf8(prompt))
+    {
+        throw ProtocolError("prompt is not valid UTF-8");
+    }
+    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens)
+    {
+        throw ProtocolError("max_tokens must be between 1 and 256");
+    }
+    if (prompt.size() > kMaxPayloadSize - 2 * sizeof(std::uint32_t))
+    {
+        throw ProtocolError("inference request exceeds the 1 MiB payload limit");
+    }
 }
 
 } // namespace
@@ -189,22 +212,7 @@ Message make_worker_registration(std::uint16_t callback_port)
 
 std::uint16_t parse_worker_registration(const Message &message)
 {
-    if (message.type != MessageType::RegisterWorker)
-    {
-        throw ProtocolError("expected a REGISTER_WORKER message");
-    }
-    if (message.payload.size() != sizeof(std::uint16_t))
-    {
-        throw ProtocolError("REGISTER_WORKER must contain one callback port");
-    }
-    std::uint16_t network_port = 0;
-    std::memcpy(&network_port, message.payload.data(), sizeof(network_port));
-    const std::uint16_t callback_port = ntohs(network_port);
-    if (callback_port == 0)
-    {
-        throw ProtocolError("worker callback port must be between 1 and 65535");
-    }
-    return callback_port;
+    return parse_worker_registration_message(message).callback_port;
 }
 
 Message make_registration_ack()
@@ -218,6 +226,296 @@ void parse_registration_ack(const Message &message)
     {
         throw ProtocolError("expected an empty REGISTER_ACK message");
     }
+}
+
+Message make_worker_registration(std::uint16_t callback_port,
+                                 const WorkerCapabilities &capabilities)
+{
+    if (callback_port == 0)
+    {
+        throw ProtocolError("worker callback port must be between 1 and 65535");
+    }
+    if (capabilities.slots == 0)
+    {
+        throw ProtocolError("worker slot count must be positive");
+    }
+    if (capabilities.max_tokens == 0 || capabilities.max_tokens > kMaxGenerationTokens)
+    {
+        throw ProtocolError("worker max tokens must be between 1 and 256");
+    }
+    if (capabilities.model.size() > kMaxModelNameLength)
+    {
+        throw ProtocolError("worker model name is too long");
+    }
+    if (!is_valid_utf8(capabilities.model))
+    {
+        throw ProtocolError("worker model name is not valid UTF-8");
+    }
+
+    const std::uint16_t network_port = htons(callback_port);
+    const std::uint16_t network_slots = htons(capabilities.slots);
+    const std::uint32_t network_context = htonl(capabilities.context_size);
+    const std::uint16_t network_tokens = htons(capabilities.max_tokens);
+    const std::uint16_t network_model_size =
+        htons(static_cast<std::uint16_t>(capabilities.model.size()));
+    const std::uint8_t flags = capabilities.streaming ? 0x01U : 0x00U;
+
+    Message message{MessageType::RegisterWorker, {}};
+    message.payload.resize(14 + capabilities.model.size());
+    std::uint8_t *cursor = message.payload.data();
+    std::memcpy(cursor, &network_port, sizeof(network_port));
+    cursor += sizeof(network_port);
+    *cursor++ = kProtocolVersion;
+    std::memcpy(cursor, &network_slots, sizeof(network_slots));
+    cursor += sizeof(network_slots);
+    std::memcpy(cursor, &network_context, sizeof(network_context));
+    cursor += sizeof(network_context);
+    std::memcpy(cursor, &network_tokens, sizeof(network_tokens));
+    cursor += sizeof(network_tokens);
+    *cursor++ = flags;
+    std::memcpy(cursor, &network_model_size, sizeof(network_model_size));
+    cursor += sizeof(network_model_size);
+    if (!capabilities.model.empty())
+    {
+        std::memcpy(cursor, capabilities.model.data(), capabilities.model.size());
+    }
+    return message;
+}
+
+WorkerRegistration parse_worker_registration_message(const Message &message)
+{
+    if (message.type != MessageType::RegisterWorker)
+    {
+        throw ProtocolError("expected a REGISTER_WORKER message");
+    }
+    if (message.payload.size() == sizeof(std::uint16_t))
+    {
+        std::uint16_t network_port = 0;
+        std::memcpy(&network_port, message.payload.data(), sizeof(network_port));
+        const std::uint16_t callback_port = ntohs(network_port);
+        if (callback_port == 0)
+        {
+            throw ProtocolError("worker callback port must be between 1 and 65535");
+        }
+        // Legacy peers advertise nothing: one slot and the classic response path.
+        return {callback_port, WorkerCapabilities{}};
+    }
+    if (message.payload.size() < 14)
+    {
+        throw ProtocolError("REGISTER_WORKER must contain a callback port or a v2 payload");
+    }
+    const std::uint8_t *cursor = message.payload.data();
+    std::uint16_t network_port = 0;
+    std::memcpy(&network_port, cursor, sizeof(network_port));
+    cursor += sizeof(network_port);
+    WorkerRegistration registration;
+    registration.callback_port = ntohs(network_port);
+    if (registration.callback_port == 0)
+    {
+        throw ProtocolError("worker callback port must be between 1 and 65535");
+    }
+    registration.capabilities.protocol_version = *cursor++;
+    if (registration.capabilities.protocol_version != kProtocolVersion)
+    {
+        throw ProtocolError("unsupported worker protocol version");
+    }
+    std::uint16_t network_slots = 0;
+    std::memcpy(&network_slots, cursor, sizeof(network_slots));
+    cursor += sizeof(network_slots);
+    registration.capabilities.slots = ntohs(network_slots);
+    if (registration.capabilities.slots == 0 || registration.capabilities.slots > 256)
+    {
+        throw ProtocolError("worker slot count must be between 1 and 256");
+    }
+    std::uint32_t network_context = 0;
+    std::memcpy(&network_context, cursor, sizeof(network_context));
+    cursor += sizeof(network_context);
+    registration.capabilities.context_size = ntohl(network_context);
+    std::uint16_t network_tokens = 0;
+    std::memcpy(&network_tokens, cursor, sizeof(network_tokens));
+    cursor += sizeof(network_tokens);
+    registration.capabilities.max_tokens = ntohs(network_tokens);
+    if (registration.capabilities.max_tokens == 0 ||
+        registration.capabilities.max_tokens > kMaxGenerationTokens)
+    {
+        throw ProtocolError("worker max tokens must be between 1 and 256");
+    }
+    const std::uint8_t flags = *cursor++;
+    if ((flags & ~0x01U) != 0)
+    {
+        throw ProtocolError("worker capabilities contain unknown flags");
+    }
+    registration.capabilities.streaming = (flags & 0x01U) != 0;
+    std::uint16_t network_model_size = 0;
+    std::memcpy(&network_model_size, cursor, sizeof(network_model_size));
+    cursor += sizeof(network_model_size);
+    const std::size_t model_size = ntohs(network_model_size);
+    if (model_size > kMaxModelNameLength)
+    {
+        throw ProtocolError("worker model name is too long");
+    }
+    if (message.payload.size() != 14 + model_size)
+    {
+        throw ProtocolError("REGISTER_WORKER payload size does not match its model name");
+    }
+    registration.capabilities.model.assign(reinterpret_cast<const char *>(cursor), model_size);
+    if (!is_valid_utf8(registration.capabilities.model))
+    {
+        throw ProtocolError("worker model name is not valid UTF-8");
+    }
+    return registration;
+}
+
+Message
+make_infer_stream(std::string_view prompt, std::uint32_t max_tokens, std::uint32_t request_id)
+{
+    validate_prompt_and_tokens(prompt, max_tokens);
+    if (request_id == 0)
+    {
+        throw ProtocolError("stream request id must be non-zero");
+    }
+    Message message{MessageType::InferStream, {}};
+    message.payload.resize(2 * sizeof(std::uint32_t) + prompt.size());
+    const std::uint32_t network_request = htonl(request_id);
+    const std::uint32_t network_tokens = htonl(max_tokens);
+    std::memcpy(message.payload.data(), &network_request, sizeof(network_request));
+    std::memcpy(
+        message.payload.data() + sizeof(network_request), &network_tokens, sizeof(network_tokens));
+    std::memcpy(message.payload.data() + 2 * sizeof(std::uint32_t), prompt.data(), prompt.size());
+    return message;
+}
+
+StreamRequest parse_infer_stream(const Message &message)
+{
+    if (message.type != MessageType::InferStream)
+    {
+        throw ProtocolError("expected an INFER_STREAM message");
+    }
+    if (message.payload.size() <= 2 * sizeof(std::uint32_t))
+    {
+        throw ProtocolError("INFER_STREAM must contain a request id, max_tokens, and a prompt");
+    }
+    std::uint32_t network_request = 0;
+    std::uint32_t network_tokens = 0;
+    std::memcpy(&network_request, message.payload.data(), sizeof(network_request));
+    std::memcpy(
+        &network_tokens, message.payload.data() + sizeof(network_request), sizeof(network_tokens));
+    const std::uint32_t request_id = ntohl(network_request);
+    if (request_id == 0)
+    {
+        throw ProtocolError("stream request id must be non-zero");
+    }
+    std::string prompt(message.payload.begin() + 2 * sizeof(std::uint32_t), message.payload.end());
+    validate_prompt_and_tokens(prompt, ntohl(network_tokens));
+    return {request_id, ntohl(network_tokens), std::move(prompt)};
+}
+
+Message make_infer_chunk(const StreamChunk &chunk)
+{
+    if (chunk.request_id == 0)
+    {
+        throw ProtocolError("stream chunk request id must be non-zero");
+    }
+    if (!is_valid_utf8(chunk.text))
+    {
+        throw ProtocolError("stream chunk is not valid UTF-8");
+    }
+    if (chunk.text.size() > kMaxPayloadSize - 9)
+    {
+        throw ProtocolError("stream chunk exceeds the 1 MiB payload limit");
+    }
+    Message message{MessageType::InferChunk, {}};
+    message.payload.resize(9 + chunk.text.size());
+    const std::uint32_t network_request = htonl(chunk.request_id);
+    const std::uint32_t network_sequence = htonl(chunk.sequence);
+    std::memcpy(message.payload.data(), &network_request, sizeof(network_request));
+    std::memcpy(message.payload.data() + sizeof(network_request),
+                &network_sequence,
+                sizeof(network_sequence));
+    std::uint8_t flags = 0;
+    if (chunk.final)
+    {
+        flags |= kChunkFinal;
+    }
+    if (chunk.cancelled)
+    {
+        flags |= kChunkCancelled;
+    }
+    message.payload[8] = flags;
+    if (!chunk.text.empty())
+    {
+        std::memcpy(message.payload.data() + 9, chunk.text.data(), chunk.text.size());
+    }
+    return message;
+}
+
+StreamChunk parse_infer_chunk(const Message &message)
+{
+    if (message.type != MessageType::InferChunk)
+    {
+        throw ProtocolError("expected an INFER_CHUNK message");
+    }
+    if (message.payload.size() < 9)
+    {
+        throw ProtocolError("INFER_CHUNK must contain a request id, sequence, and flags");
+    }
+    std::uint32_t network_request = 0;
+    std::uint32_t network_sequence = 0;
+    std::memcpy(&network_request, message.payload.data(), sizeof(network_request));
+    std::memcpy(&network_sequence,
+                message.payload.data() + sizeof(network_request),
+                sizeof(network_sequence));
+    const std::uint8_t flags = message.payload[8];
+    if ((flags & ~(kChunkFinal | kChunkCancelled)) != 0)
+    {
+        throw ProtocolError("INFER_CHUNK contains unknown flags");
+    }
+    StreamChunk chunk;
+    chunk.request_id = ntohl(network_request);
+    if (chunk.request_id == 0)
+    {
+        throw ProtocolError("stream chunk request id must be non-zero");
+    }
+    chunk.sequence = ntohl(network_sequence);
+    chunk.final = (flags & kChunkFinal) != 0;
+    chunk.cancelled = (flags & kChunkCancelled) != 0;
+    chunk.text.assign(reinterpret_cast<const char *>(message.payload.data() + 9),
+                      message.payload.size() - 9);
+    if (!is_valid_utf8(chunk.text))
+    {
+        throw ProtocolError("stream chunk is not valid UTF-8");
+    }
+    return chunk;
+}
+
+Message make_cancel_request(std::uint32_t request_id)
+{
+    if (request_id == 0)
+    {
+        throw ProtocolError("cancel request id must be non-zero");
+    }
+    const std::uint32_t network_request = htonl(request_id);
+    Message message{MessageType::CancelRequest, {}};
+    message.payload.resize(sizeof(network_request));
+    std::memcpy(message.payload.data(), &network_request, sizeof(network_request));
+    return message;
+}
+
+std::uint32_t parse_cancel_request(const Message &message)
+{
+    if (message.type != MessageType::CancelRequest ||
+        message.payload.size() != sizeof(std::uint32_t))
+    {
+        throw ProtocolError("CANCEL_REQUEST must contain one request id");
+    }
+    std::uint32_t network_request = 0;
+    std::memcpy(&network_request, message.payload.data(), sizeof(network_request));
+    const std::uint32_t request_id = ntohl(network_request);
+    if (request_id == 0)
+    {
+        throw ProtocolError("cancel request id must be non-zero");
+    }
+    return request_id;
 }
 
 void set_socket_timeouts(int fd, int timeout_seconds)

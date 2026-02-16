@@ -215,6 +215,66 @@ void test_read_timeout()
     expect_error([&] { (void)shard::receive_message(sockets.value[1]); }, "timed out");
 }
 
+void test_capabilities_and_stream_messages()
+{
+    shard::WorkerCapabilities capabilities;
+    capabilities.protocol_version = shard::kProtocolVersion;
+    capabilities.slots = 2;
+    capabilities.context_size = 4096;
+    capabilities.max_tokens = 128;
+    capabilities.streaming = true;
+    capabilities.model = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+
+    const shard::Message registration = shard::make_worker_registration(9123, capabilities);
+    const shard::WorkerRegistration decoded =
+        shard::parse_worker_registration_message(registration);
+    CHECK(decoded.callback_port == 9123);
+    CHECK(decoded.capabilities.protocol_version == shard::kProtocolVersion);
+    CHECK(decoded.capabilities.slots == 2);
+    CHECK(decoded.capabilities.context_size == 4096);
+    CHECK(decoded.capabilities.max_tokens == 128);
+    CHECK(decoded.capabilities.streaming);
+    CHECK(decoded.capabilities.model == capabilities.model);
+
+    // Legacy two-byte registration still decodes with v1 defaults.
+    const shard::WorkerRegistration legacy =
+        shard::parse_worker_registration_message(shard::make_worker_registration(9001));
+    CHECK(legacy.callback_port == 9001);
+    CHECK(legacy.capabilities.protocol_version == 1);
+    CHECK(legacy.capabilities.slots == 1);
+    CHECK(!legacy.capabilities.streaming);
+
+    const shard::Message stream_request = shard::make_infer_stream("stream me", 12, 77);
+    const shard::StreamRequest request = shard::parse_infer_stream(stream_request);
+    CHECK(request.request_id == 77);
+    CHECK(request.max_tokens == 12);
+    CHECK(request.prompt == "stream me");
+    expect_error([] { (void)shard::make_infer_stream("x", 1, 0); }, "non-zero");
+
+    shard::StreamChunk chunk{77, 3, true, false, "snowman \xE2\x98\x83"};
+    const shard::StreamChunk decoded_chunk =
+        shard::parse_infer_chunk(shard::make_infer_chunk(chunk));
+    CHECK(decoded_chunk.request_id == 77);
+    CHECK(decoded_chunk.sequence == 3);
+    CHECK(decoded_chunk.final);
+    CHECK(!decoded_chunk.cancelled);
+    CHECK(decoded_chunk.text == chunk.text);
+
+    shard::StreamChunk cancelled{77, 4, true, true, ""};
+    const shard::StreamChunk decoded_cancel =
+        shard::parse_infer_chunk(shard::make_infer_chunk(cancelled));
+    CHECK(decoded_cancel.cancelled);
+    CHECK(decoded_cancel.final);
+
+    CHECK(shard::parse_cancel_request(shard::make_cancel_request(77)) == 77);
+    expect_error([] { (void)shard::make_cancel_request(0); }, "non-zero");
+
+    shard::Message bad_flags{shard::MessageType::InferChunk, {0, 0, 0, 1, 0, 0, 0, 0, 0x80}};
+    expect_error([&] { (void)shard::parse_infer_chunk(bad_flags); }, "unknown flags");
+    shard::Message bad_chunk{shard::MessageType::InferChunk, {0, 0, 0, 1}};
+    expect_error([&] { (void)shard::parse_infer_chunk(bad_chunk); }, "sequence");
+}
+
 } // namespace
 
 int main()
@@ -224,6 +284,7 @@ int main()
     test_large_message_write_loop();
     test_validation();
     test_registration_messages();
+    test_capabilities_and_stream_messages();
     test_oversize_rejected_before_body();
     test_bad_type_and_disconnect();
     test_read_timeout();
