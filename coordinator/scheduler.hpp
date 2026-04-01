@@ -3,10 +3,12 @@
 #include "coordinator/registry.hpp"
 
 #include <condition_variable>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -21,6 +23,7 @@ enum class JobStatus
     Running,
     Succeeded,
     Failed,
+    Cancelled,
 };
 
 struct JobSnapshot
@@ -36,8 +39,8 @@ struct JobSnapshot
 class InferenceScheduler
 {
 public:
-    using Callback =
-        std::function<std::string(const WorkerRecord &, std::string_view, std::uint32_t)>;
+    using Callback = std::function<std::string(
+        const WorkerRecord &, std::string_view, std::uint32_t, const StreamHooks &)>;
 
     InferenceScheduler(WorkerRegistry &registry,
                        Callback callback,
@@ -48,7 +51,11 @@ public:
     InferenceScheduler(const InferenceScheduler &) = delete;
     InferenceScheduler &operator=(const InferenceScheduler &) = delete;
 
-    [[nodiscard]] std::uint64_t submit(std::string prompt, std::uint32_t max_tokens);
+    [[nodiscard]] std::uint64_t
+    submit(std::string prompt, std::uint32_t max_tokens, ChunkSink on_chunk = {});
+    // Requests cancellation of a running job. Returns false for unknown or
+    // already finished jobs.
+    [[nodiscard]] bool cancel(std::uint64_t job_id);
     [[nodiscard]] std::vector<JobSnapshot> jobs() const;
     void wait();
 
@@ -56,7 +63,10 @@ private:
     void run(std::uint64_t job_id,
              WorkerRecord worker,
              std::string prompt,
-             std::uint32_t max_tokens) noexcept;
+             std::uint32_t max_tokens,
+             std::uint32_t request_id,
+             ChunkSink on_chunk,
+             std::shared_ptr<std::atomic_bool> cancelled) noexcept;
     void finish_job(std::uint64_t job_id, JobStatus status, std::string detail) noexcept;
     void set_job_worker(std::uint64_t job_id, std::string_view worker);
     void evict_history_locked();
@@ -68,8 +78,10 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable idle_;
     std::map<std::uint64_t, JobSnapshot> jobs_;
+    std::map<std::uint64_t, std::shared_ptr<std::atomic_bool>> cancel_flags_;
     std::size_t active_jobs_ = 0;
     std::uint64_t next_job_id_ = 1;
+    std::uint32_t next_request_id_ = 1;
 };
 
 } // namespace shard

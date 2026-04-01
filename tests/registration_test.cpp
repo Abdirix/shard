@@ -85,6 +85,60 @@ void test_authenticated_registration()
     CHECK(registered->endpoint.port == 9123);
 }
 
+void test_capability_registration()
+{
+    shard::WorkerRegistry registry;
+    shard::TlsContext coordinator_tls(shard::TlsRole::Server, credentials("shard-coordinator"));
+    shard::TlsContext worker_tls(shard::TlsRole::Client, credentials("worker-one"));
+    shard::UniqueFd listener = shard::create_tcp_listener({"127.0.0.1", 0});
+    const shard::Endpoint endpoint{"127.0.0.1", shard::listener_port(listener.get())};
+    std::exception_ptr server_error;
+    std::thread server_thread(
+        [&]
+        {
+            try
+            {
+                shard::UniqueFd client(::accept(listener.get(), nullptr, nullptr));
+                if (!client)
+                {
+                    throw std::runtime_error("accept failed");
+                }
+                shard::set_socket_timeouts(client.get(), 2);
+                (void)shard::handle_worker_registration(client.get(), coordinator_tls, registry);
+            }
+            catch (...)
+            {
+                server_error = std::current_exception();
+            }
+        });
+
+    shard::WorkerCapabilities capabilities;
+    capabilities.protocol_version = shard::kProtocolVersion;
+    capabilities.slots = 3;
+    capabilities.context_size = 8192;
+    capabilities.max_tokens = 256;
+    capabilities.streaming = true;
+    capabilities.model = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+
+    shard::UniqueFd socket = shard::connect_tcp(endpoint, 2);
+    shard::TlsStream stream = worker_tls.connect(socket.get(), "shard-coordinator");
+    shard::send_message(stream, shard::make_worker_registration(9123, capabilities));
+    shard::parse_registration_ack(shard::receive_message(stream));
+    server_thread.join();
+    if (server_error)
+    {
+        std::rethrow_exception(server_error);
+    }
+
+    const auto registered = registry.first_worker();
+    CHECK(registered.has_value());
+    CHECK(registered->capabilities.protocol_version == shard::kProtocolVersion);
+    CHECK(registered->capabilities.slots == 3);
+    CHECK(registered->capabilities.context_size == 8192);
+    CHECK(registered->capabilities.streaming);
+    CHECK(registered->capabilities.model == capabilities.model);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -98,6 +152,7 @@ int main(int argc, char **argv)
     try
     {
         test_authenticated_registration();
+        test_capability_registration();
     }
     catch (const std::exception &error)
     {

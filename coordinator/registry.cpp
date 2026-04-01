@@ -26,6 +26,7 @@ RegistrationResult WorkerRegistry::register_worker(WorkerRecord worker)
         throw std::runtime_error("worker identity is already registered with another certificate");
     }
     existing->endpoint = std::move(worker.endpoint);
+    existing->capabilities = std::move(worker.capabilities);
     existing->last_seen = seen;
     return RegistrationResult::Refreshed;
 }

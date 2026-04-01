@@ -248,8 +248,8 @@ shard::TlsStream connect_worker(const shard::WorkerRecord &worker,
     }
     catch (const std::exception &error)
     {
-        throw shard::WorkerUnavailable("worker " + worker.identity + " unavailable: " +
-                                       error.what());
+        throw shard::WorkerUnavailable("worker " + worker.identity +
+                                       " unavailable: " + error.what());
     }
 }
 
@@ -258,6 +258,8 @@ void print_help()
     std::cout << "Commands:\n"
                  "  workers                 List registered workers\n"
                  "  infer MAX_TOKENS PROMPT Start an inference job\n"
+                 "  stream MAX_TOKENS PROMPT Start a streaming inference job\n"
+                 "  cancel JOB_ID           Cancel a queued or running job\n"
                  "  jobs                    Show inference jobs and results\n"
                  "  help                    Show this help\n"
                  "  quit                    Stop the coordinator\n";
@@ -275,11 +277,18 @@ void list_workers(const shard::WorkerRegistry &registry)
     {
         std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << "  "
                   << (worker.busy ? "busy" : "ready") << "  age "
-                  << shard::worker_age(worker).count() << "s\n";
+                  << shard::worker_age(worker).count() << "s";
+        if (!worker.capabilities.model.empty())
+        {
+            std::cout << "  model " << worker.capabilities.model;
+        }
+        std::cout << "  context " << worker.capabilities.context_size << "  slots "
+                  << worker.capabilities.slots << "  "
+                  << (worker.capabilities.streaming ? "streaming" : "batch-only") << '\n';
     }
 }
 
-void infer(std::string_view arguments, shard::InferenceScheduler &scheduler)
+void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler, bool streaming)
 {
     std::istringstream input{std::string(arguments)};
     std::string token_text;
@@ -288,16 +297,48 @@ void infer(std::string_view arguments, shard::InferenceScheduler &scheduler)
     std::getline(input >> std::ws, prompt);
     if (token_text.empty() || prompt.empty())
     {
-        throw std::invalid_argument("usage: infer MAX_TOKENS PROMPT");
+        throw std::invalid_argument(streaming ? "usage: stream MAX_TOKENS PROMPT"
+                                              : "usage: infer MAX_TOKENS PROMPT");
     }
     const unsigned long parsed = parse_number(token_text, "max tokens");
     if (parsed == 0 || parsed > shard::kMaxGenerationTokens)
     {
         throw std::invalid_argument("max tokens must be between 1 and 256");
     }
-    const std::uint64_t job_id =
-        scheduler.submit(std::move(prompt), static_cast<std::uint32_t>(parsed));
+    shard::ChunkSink on_chunk;
+    if (streaming)
+    {
+        on_chunk = [](std::string_view chunk)
+        {
+            std::lock_guard lock(output_mutex);
+            std::cout << chunk << std::flush;
+        };
+        std::cout << "Streaming response:\n";
+    }
+    const std::uint64_t job_id = scheduler.submit(
+        std::move(prompt), static_cast<std::uint32_t>(parsed), std::move(on_chunk));
+    if (streaming)
+    {
+        std::lock_guard lock(output_mutex);
+        std::cout << "\nJob " << job_id << " finished streaming\n";
+        return;
+    }
     std::cout << "Started job " << job_id << '\n';
+}
+
+void cancel_job(std::string_view argument, shard::InferenceScheduler &scheduler)
+{
+    const std::string text(argument);
+    if (text.empty())
+    {
+        throw std::invalid_argument("usage: cancel JOB_ID");
+    }
+    const unsigned long job_id = parse_number(text, "job id");
+    if (!scheduler.cancel(job_id))
+    {
+        throw std::runtime_error("job " + text + " is not running");
+    }
+    std::cout << "Cancellation requested for job " << job_id << '\n';
 }
 
 void list_jobs(const shard::InferenceScheduler &scheduler)
@@ -346,7 +387,15 @@ void run_console(shard::WorkerRegistry &registry, shard::InferenceScheduler &sch
             }
             else if (command == "infer")
             {
-                infer(arguments, scheduler);
+                submit_job(arguments, scheduler, false);
+            }
+            else if (command == "stream")
+            {
+                submit_job(arguments, scheduler, true);
+            }
+            else if (command == "cancel")
+            {
+                cancel_job(arguments, scheduler);
             }
             else if (!command.empty())
             {
@@ -375,13 +424,46 @@ int main(int argc, char **argv)
             registry,
             [&](const shard::WorkerRecord &worker,
                 std::string_view prompt,
-                std::uint32_t max_tokens)
+                std::uint32_t max_tokens,
+                const shard::StreamHooks &hooks) -> std::string
             {
-                shard::TlsStream stream = connect_worker(worker,
-                                                        callback_tls,
-                                                        options.connect_timeout_seconds,
-                                                        options.timeout_seconds);
-                return shard::infer_remote(stream, prompt, max_tokens);
+                shard::TlsStream stream = connect_worker(
+                    worker, callback_tls, options.connect_timeout_seconds, options.timeout_seconds);
+                if (!hooks.on_chunk)
+                {
+                    return shard::infer_remote(stream, prompt, max_tokens);
+                }
+                if (!worker.capabilities.streaming)
+                {
+                    throw shard::RemoteWorkerError("worker does not support token streaming");
+                }
+                try
+                {
+                    shard::StreamResult result =
+                        shard::infer_remote_stream(stream, prompt, max_tokens, hooks);
+                    if (result.cancelled)
+                    {
+                        throw shard::StreamCancelled();
+                    }
+                    return result.text;
+                }
+                catch (const shard::StreamCancelled &)
+                {
+                    // Ask the worker to stop on a separate control connection;
+                    // this one may still be busy writing chunks.
+                    try
+                    {
+                        shard::TlsStream control = connect_worker(worker,
+                                                                  callback_tls,
+                                                                  options.connect_timeout_seconds,
+                                                                  options.timeout_seconds);
+                        shard::cancel_remote(control, hooks.request_id);
+                    }
+                    catch (const std::exception &)
+                    {
+                    }
+                    throw;
+                }
             },
             static_cast<std::size_t>(options.retries),
             options.job_history);

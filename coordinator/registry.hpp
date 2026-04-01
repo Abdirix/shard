@@ -1,12 +1,14 @@
 #pragma once
 
 #include "common/network.hpp"
+#include "common/protocol.hpp"
 
 #include <chrono>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace shard
@@ -17,8 +19,21 @@ struct WorkerRecord
     std::string identity;
     std::string fingerprint;
     Endpoint endpoint;
+    WorkerCapabilities capabilities;
     bool busy = false;
     std::chrono::steady_clock::time_point last_seen = std::chrono::steady_clock::now();
+
+    WorkerRecord() = default;
+    WorkerRecord(std::string id,
+                 std::string certificate_fingerprint,
+                 Endpoint worker_endpoint,
+                 WorkerCapabilities worker_capabilities = {},
+                 bool worker_busy = false)
+        : identity(std::move(id)), fingerprint(std::move(certificate_fingerprint)),
+          endpoint(std::move(worker_endpoint)), capabilities(std::move(worker_capabilities)),
+          busy(worker_busy)
+    {
+    }
 };
 
 // Age of a registry record at the time of the call.
