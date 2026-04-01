@@ -4,16 +4,21 @@ Shard is a small distributed inference runtime for sending GGUF model requests
 to workers on other machines. It keeps the protocol and scheduling logic
 explicit so the system can grow into a dedicated inference scheduler.
 
-## V1
+## V2
 
-- Workers register their callback address with the coordinator.
+- Workers register their callback address and capabilities (protocol version,
+  model name, context size, slots, streaming support) with the coordinator.
 - Mutual TLS authenticates every coordinator and worker connection.
 - The coordinator schedules jobs across available workers in round-robin order.
 - One job runs per worker; requests are rejected immediately when all are busy.
 - Workers load local GGUF models through a pinned llama.cpp revision.
+- Streaming requests deliver UTF-8 token chunks as they are generated, with a
+  final chunk carrying completion or cancellation.
+- `cancel JOB_ID` stops a running stream: the coordinator closes the stream and
+  sends an explicit cancel request to the worker, which stops between tokens.
 
-V1 is designed for a private LAN. It does not yet provide heartbeats, automatic
-re-registration, request queues, token streaming, or Internet-facing hardening.
+V2 is designed for a private LAN. It does not yet provide request queues,
+resource-aware placement, model partitioning, or Internet-facing hardening.
 
 ## Build and test
 
@@ -56,9 +61,11 @@ nix run path:.#worker -- \
   --ca certs/ca.crt
 ```
 
-The coordinator accepts `workers`, `infer MAX_TOKENS PROMPT`, `jobs`, `help`,
-and `quit`. Open the coordinator registration port and each worker callback
-port only on the private network.
+The coordinator accepts `workers`, `infer MAX_TOKENS PROMPT`,
+`stream MAX_TOKENS PROMPT`, `cancel JOB_ID`, `jobs`, `help`, and `quit`. Open the
+coordinator registration port and each worker callback port only on the private
+network. `stream` prints tokens as they arrive; `infer` keeps the original
+single-response behavior and still works with V1 workers.
 
 ### Lifecycle controls
 

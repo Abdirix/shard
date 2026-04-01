@@ -1,4 +1,4 @@
-# V1 two-machine validation
+# V2 two-machine validation
 
 Use `build-server` for the coordinator and one worker, and `test-server` for a
 second worker. Both workers need a readable GGUF model, but the model paths do
@@ -36,7 +36,17 @@ not need to match.
 12. Start a job against a worker whose host is unreachable and confirm it fails
     within `--connect-timeout`, then confirm `--retries` moves it to another
     ready worker.
+13. Run `workers` and confirm each entry shows its model name, context size,
+    slot count, and `streaming`.
+14. Run `stream 64 PROMPT` and confirm tokens appear incrementally, the final
+    output matches a non-streamed `infer` for the same prompt and seed, and the
+    job completes successfully.
+15. Start a long `stream`, run `cancel JOB_ID`, and confirm generation stops
+    within a token or two, the job reports `cancelled`, and the worker returns to
+    `ready`.
+16. Submit `infer` to a V1 worker (if one is available) and confirm the legacy
+    single-response path still works.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring
-V1 complete.
+V2 complete.

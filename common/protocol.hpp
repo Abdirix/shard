@@ -13,6 +13,8 @@ namespace shard
 inline constexpr std::size_t kHeaderSize = 5;
 inline constexpr std::uint32_t kMaxPayloadSize = 1024U * 1024U;
 inline constexpr std::uint32_t kMaxGenerationTokens = 256;
+inline constexpr std::uint8_t kProtocolVersion = 2;
+inline constexpr std::size_t kMaxModelNameLength = 64;
 
 enum class MessageType : std::uint8_t
 {
@@ -20,7 +22,46 @@ enum class MessageType : std::uint8_t
     InferResponse = 0x02,
     RegisterWorker = 0x03,
     RegisterAck = 0x04,
+    InferStream = 0x05,
+    InferChunk = 0x06,
+    CancelRequest = 0x07,
     Error = 0xFF,
+};
+
+// Chunk flags carried in every INFER_CHUNK message.
+inline constexpr std::uint8_t kChunkFinal = 0x01;
+inline constexpr std::uint8_t kChunkCancelled = 0x02;
+
+struct WorkerCapabilities
+{
+    std::uint8_t protocol_version = 1;
+    std::uint16_t slots = 1;
+    std::uint32_t context_size = 0;
+    std::uint16_t max_tokens = static_cast<std::uint16_t>(kMaxGenerationTokens);
+    bool streaming = false;
+    std::string model;
+};
+
+struct WorkerRegistration
+{
+    std::uint16_t callback_port = 0;
+    WorkerCapabilities capabilities;
+};
+
+struct StreamRequest
+{
+    std::uint32_t request_id;
+    std::uint32_t max_tokens;
+    std::string prompt;
+};
+
+struct StreamChunk
+{
+    std::uint32_t request_id;
+    std::uint32_t sequence;
+    bool final = false;
+    bool cancelled = false;
+    std::string text;
 };
 
 struct Message
@@ -70,9 +111,20 @@ private:
 [[nodiscard]] Message make_text_message(MessageType type, std::string_view text);
 [[nodiscard]] std::string parse_text_message(const Message &message);
 [[nodiscard]] Message make_worker_registration(std::uint16_t callback_port);
+[[nodiscard]] Message make_worker_registration(std::uint16_t callback_port,
+                                               const WorkerCapabilities &capabilities);
 [[nodiscard]] std::uint16_t parse_worker_registration(const Message &message);
+[[nodiscard]] WorkerRegistration parse_worker_registration_message(const Message &message);
 [[nodiscard]] Message make_registration_ack();
 void parse_registration_ack(const Message &message);
+
+[[nodiscard]] Message
+make_infer_stream(std::string_view prompt, std::uint32_t max_tokens, std::uint32_t request_id);
+[[nodiscard]] StreamRequest parse_infer_stream(const Message &message);
+[[nodiscard]] Message make_infer_chunk(const StreamChunk &chunk);
+[[nodiscard]] StreamChunk parse_infer_chunk(const Message &message);
+[[nodiscard]] Message make_cancel_request(std::uint32_t request_id);
+[[nodiscard]] std::uint32_t parse_cancel_request(const Message &message);
 
 void set_socket_timeouts(int fd, int timeout_seconds);
 void write_all(ByteStream &stream, const void *data, std::size_t size);

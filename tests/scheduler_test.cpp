@@ -4,6 +4,7 @@
 
 #include <condition_variable>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <mutex>
@@ -53,17 +54,19 @@ void test_parallel_round_robin_and_busy_rejection()
     int started = 0;
     bool released = false;
     std::vector<std::string> selected;
-    shard::InferenceScheduler scheduler(
-        registry,
-        [&](const shard::WorkerRecord &worker, std::string_view prompt, std::uint32_t)
-        {
-            std::unique_lock lock(mutex);
-            selected.push_back(worker.identity);
-            ++started;
-            ready.notify_all();
-            release.wait(lock, [&] { return released; });
-            return std::string(prompt);
-        });
+    shard::InferenceScheduler scheduler(registry,
+                                        [&](const shard::WorkerRecord &worker,
+                                            std::string_view prompt,
+                                            std::uint32_t,
+                                            const shard::StreamHooks &)
+                                        {
+                                            std::unique_lock lock(mutex);
+                                            selected.push_back(worker.identity);
+                                            ++started;
+                                            ready.notify_all();
+                                            release.wait(lock, [&] { return released; });
+                                            return std::string(prompt);
+                                        });
 
     const std::uint64_t first = scheduler.submit("first", 4);
     const std::uint64_t second = scheduler.submit("second", 4);
@@ -98,8 +101,8 @@ void test_failure_classification()
     (void)application_registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
     shard::InferenceScheduler application_scheduler(
         application_registry,
-        [](const shard::WorkerRecord &, std::string_view, std::uint32_t) -> std::string
-        { throw shard::RemoteWorkerError("model rejected request"); });
+        [](const shard::WorkerRecord &, std::string_view, std::uint32_t, const shard::StreamHooks &)
+            -> std::string { throw shard::RemoteWorkerError("model rejected request"); });
     (void)application_scheduler.submit("prompt", 4);
     application_scheduler.wait();
     CHECK(application_registry.workers().size() == 1);
@@ -110,8 +113,8 @@ void test_failure_classification()
     (void)transport_registry.register_worker({"worker-two", "two", {"127.0.0.1", 9002}});
     shard::InferenceScheduler transport_scheduler(
         transport_registry,
-        [](const shard::WorkerRecord &, std::string_view, std::uint32_t) -> std::string
-        { throw std::runtime_error("connection lost"); });
+        [](const shard::WorkerRecord &, std::string_view, std::uint32_t, const shard::StreamHooks &)
+            -> std::string { throw std::runtime_error("connection lost"); });
     (void)transport_scheduler.submit("prompt", 4);
     transport_scheduler.wait();
     CHECK(transport_registry.workers().empty());
@@ -127,8 +130,10 @@ void test_retry_on_worker_unavailable()
     std::atomic<int> attempts{0};
     shard::InferenceScheduler scheduler(
         registry,
-        [&](const shard::WorkerRecord &worker, std::string_view prompt, std::uint32_t)
-            -> std::string
+        [&](const shard::WorkerRecord &worker,
+            std::string_view prompt,
+            std::uint32_t,
+            const shard::StreamHooks &) -> std::string
         {
             ++attempts;
             if (worker.identity == "worker-one")
@@ -165,7 +170,10 @@ void test_retries_disabled()
     std::atomic<int> attempts{0};
     shard::InferenceScheduler scheduler(
         registry,
-        [&](const shard::WorkerRecord &, std::string_view, std::uint32_t) -> std::string
+        [&](const shard::WorkerRecord &,
+            std::string_view,
+            std::uint32_t,
+            const shard::StreamHooks &) -> std::string
         {
             ++attempts;
             throw shard::WorkerUnavailable("connection refused");
@@ -190,8 +198,10 @@ void test_job_history_limit()
     (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
     shard::InferenceScheduler scheduler(
         registry,
-        [](const shard::WorkerRecord &, std::string_view prompt, std::uint32_t)
-        { return std::string(prompt); },
+        [](const shard::WorkerRecord &,
+           std::string_view prompt,
+           std::uint32_t,
+           const shard::StreamHooks &) { return std::string(prompt); },
         0,
         2);
 
@@ -219,7 +229,10 @@ void test_running_jobs_are_not_evicted()
     bool released = false;
     shard::InferenceScheduler scheduler(
         registry,
-        [&](const shard::WorkerRecord &, std::string_view prompt, std::uint32_t)
+        [&](const shard::WorkerRecord &,
+            std::string_view prompt,
+            std::uint32_t,
+            const shard::StreamHooks &)
         {
             std::unique_lock lock(mutex);
             ++started;
@@ -243,6 +256,59 @@ void test_running_jobs_are_not_evicted()
     CHECK(scheduler.jobs().size() == 1);
 }
 
+void test_streaming_hooks_and_cancel()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+
+    std::mutex mutex;
+    std::condition_variable started_condition;
+    bool started = false;
+    bool request_id_seen = false;
+    std::string received;
+
+    shard::InferenceScheduler scheduler(
+        registry,
+        [&](const shard::WorkerRecord &,
+            std::string_view,
+            std::uint32_t,
+            const shard::StreamHooks &hooks) -> std::string
+        {
+            request_id_seen = hooks.request_id != 0;
+            hooks.on_chunk("Hel");
+            hooks.on_chunk("lo");
+            std::unique_lock lock(mutex);
+            started = true;
+            started_condition.notify_all();
+            while (!hooks.cancel_requested())
+            {
+                started_condition.wait_for(lock, std::chrono::milliseconds(10));
+            }
+            throw shard::StreamCancelled();
+        },
+        0,
+        10);
+
+    const std::uint64_t job_id =
+        scheduler.submit("stream", 1, [&](std::string_view chunk) { received.append(chunk); });
+    {
+        std::unique_lock lock(mutex);
+        started_condition.wait(lock, [&] { return started; });
+    }
+    CHECK(scheduler.cancel(job_id));
+    scheduler.wait();
+
+    CHECK(request_id_seen);
+    CHECK(received == "Hello");
+    const auto jobs = scheduler.jobs();
+    CHECK(jobs.size() == 1);
+    CHECK(jobs[0].status == shard::JobStatus::Cancelled);
+    CHECK(jobs[0].detail == "cancelled");
+    CHECK(!registry.workers().front().busy);
+    // A finished job cannot be cancelled again.
+    CHECK(!scheduler.cancel(job_id));
+}
+
 } // namespace
 
 int main()
@@ -253,6 +319,7 @@ int main()
     test_retries_disabled();
     test_job_history_limit();
     test_running_jobs_are_not_evicted();
+    test_streaming_hooks_and_cancel();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";

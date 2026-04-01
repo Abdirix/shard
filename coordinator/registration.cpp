@@ -35,9 +35,12 @@ handle_worker_registration(int fd, const TlsContext &tls, WorkerRegistry &regist
     TlsStream stream = tls.accept(fd);
     try
     {
-        const std::uint16_t callback_port = parse_worker_registration(receive_message(stream));
-        WorkerRecord worker{
-            stream.peer_identity(), stream.peer_fingerprint(), {peer_host(fd), callback_port}};
+        const WorkerRegistration registration =
+            parse_worker_registration_message(receive_message(stream));
+        WorkerRecord worker{stream.peer_identity(),
+                            stream.peer_fingerprint(),
+                            {peer_host(fd), registration.callback_port},
+                            registration.capabilities};
         const RegistrationResult result = registry.register_worker(worker);
         send_message(stream, make_registration_ack());
         return {std::move(worker), result};
