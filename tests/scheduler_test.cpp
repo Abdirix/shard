@@ -91,8 +91,8 @@ void test_parallel_round_robin_and_busy_rejection()
     CHECK(jobs[1].status == shard::JobStatus::Succeeded);
     CHECK(jobs[1].detail == "second");
     const auto workers = registry.workers();
-    CHECK(!workers[0].busy);
-    CHECK(!workers[1].busy);
+    CHECK(workers[0].active_jobs == 0);
+    CHECK(workers[1].active_jobs == 0);
 }
 
 void test_failure_classification()
@@ -106,7 +106,7 @@ void test_failure_classification()
     (void)application_scheduler.submit("prompt", 4);
     application_scheduler.wait();
     CHECK(application_registry.workers().size() == 1);
-    CHECK(!application_registry.workers().front().busy);
+    CHECK(application_registry.workers().front().active_jobs == 0);
     CHECK(application_scheduler.jobs().front().detail.find("worker error") != std::string::npos);
 
     shard::WorkerRegistry transport_registry;
@@ -156,7 +156,7 @@ void test_retry_on_worker_unavailable()
     CHECK(jobs[0].worker == "worker-two");
     for (const auto &worker : registry.workers())
     {
-        CHECK(!worker.busy);
+        CHECK(worker.active_jobs == 0);
     }
     CHECK(registry.workers().size() == 2);
 }
@@ -304,7 +304,7 @@ void test_streaming_hooks_and_cancel()
     CHECK(jobs.size() == 1);
     CHECK(jobs[0].status == shard::JobStatus::Cancelled);
     CHECK(jobs[0].detail == "cancelled");
-    CHECK(!registry.workers().front().busy);
+    CHECK(registry.workers().front().active_jobs == 0);
     // A finished job cannot be cancelled again.
     CHECK(!scheduler.cancel(job_id));
 }

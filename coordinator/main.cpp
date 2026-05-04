@@ -276,7 +276,7 @@ void list_workers(const shard::WorkerRegistry &registry)
     for (const auto &worker : workers)
     {
         std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << "  "
-                  << (worker.busy ? "busy" : "ready") << "  age "
+                  << (worker.has_free_slot() ? "ready" : "busy") << "  age "
                   << shard::worker_age(worker).count() << "s";
         if (!worker.capabilities.model.empty())
         {
