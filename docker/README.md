@@ -1,0 +1,36 @@
+# Container workers
+
+The compose topology runs one coordinator and two CPU workers on the same
+container network. Workers register the address the coordinator observed, so
+the coordinator connects back over the compose network rather than through a
+published host port.
+
+## Build and run
+
+```bash
+# Certificates and a model must exist on the host.
+nix run path:.#generate-certs -- certs
+mkdir -p models
+cp /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf models/model.gguf
+
+docker compose -f docker/docker-compose.yml up --build
+```
+
+Set `SHARD_MODEL_DIR` if the model lives elsewhere:
+
+```bash
+SHARD_MODEL_DIR=/srv/models docker compose -f docker/docker-compose.yml up --build
+```
+
+## Notes
+
+- The image builds llama.cpp at the revision pinned in `flake.nix`
+  (`LLAMA_CPP_REF` defaults to `b9190`). Rebuild when the pin changes.
+- `--slots N` creates N llama.cpp contexts sharing one loaded model, so memory
+  grows with the slot count. Keep `--slots 1` on memory-constrained hosts.
+- Certificates mount read-only at `/certs`; keys must not be baked into an
+  image.
+- The coordinator port is published for local console access. Worker callback
+  ports stay on the compose network.
+- This is still a private-LAN deployment; do not expose the coordinator port to
+  the Internet.

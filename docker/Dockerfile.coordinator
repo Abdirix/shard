@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+FROM ubuntu:24.04 AS build
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        libssl-dev \
+        ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY CMakeLists.txt LICENSE README.md ./
+COPY common ./common
+COPY coordinator ./coordinator
+COPY docs ./docs
+COPY scripts ./scripts
+COPY tests ./tests
+
+RUN cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSHARD_BUILD_TESTS=OFF \
+        -DSHARD_BUILD_WORKER=OFF \
+    && cmake --build build --target shard-coordinator
+
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 shard
+
+COPY --from=build /src/build/shard-coordinator /usr/local/bin/shard-coordinator
+
+USER shard
+WORKDIR /home/shard
+EXPOSE 9000
+ENTRYPOINT ["/usr/local/bin/shard-coordinator"]
