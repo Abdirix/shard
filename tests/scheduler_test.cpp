@@ -3,6 +3,7 @@
 #include "coordinator/scheduler.hpp"
 
 #include <condition_variable>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -42,7 +43,7 @@ template <typename Function> void expect_error(Function &&function, std::string_
     }
 }
 
-void test_parallel_round_robin_and_busy_rejection()
+void test_parallel_round_robin_and_queueing()
 {
     shard::WorkerRegistry registry;
     (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
@@ -61,7 +62,8 @@ void test_parallel_round_robin_and_busy_rejection()
                                             const shard::StreamHooks &)
                                         {
                                             std::unique_lock lock(mutex);
-                                            selected.push_back(worker.identity);
+                                            selected.push_back(worker.identity + ':' +
+                                                               std::string(prompt));
                                             ++started;
                                             ready.notify_all();
                                             release.wait(lock, [&] { return released; });
@@ -70,10 +72,19 @@ void test_parallel_round_robin_and_busy_rejection()
 
     const std::uint64_t first = scheduler.submit("first", 4);
     const std::uint64_t second = scheduler.submit("second", 4);
-    expect_error([&] { (void)scheduler.submit("third", 4); }, "busy");
     {
         std::unique_lock lock(mutex);
         ready.wait(lock, [&] { return started == 2; });
+    }
+    const std::uint64_t third = scheduler.submit("third", 4);
+    {
+        const auto jobs = scheduler.jobs();
+        CHECK(jobs.size() == 3);
+        CHECK(jobs[2].status == shard::JobStatus::Queued);
+        CHECK(jobs[2].detail.find("waiting") != std::string::npos);
+    }
+    {
+        std::unique_lock lock(mutex);
         released = true;
     }
     release.notify_all();
@@ -81,15 +92,19 @@ void test_parallel_round_robin_and_busy_rejection()
 
     CHECK(first == 1);
     CHECK(second == 2);
-    CHECK(selected.size() == 2);
+    CHECK(third == 3);
+    CHECK(selected.size() == 3);
     const auto jobs = scheduler.jobs();
-    CHECK(jobs.size() == 2);
-    CHECK(jobs[0].worker == "worker-one");
+    CHECK(jobs.size() == 3);
     CHECK(jobs[0].status == shard::JobStatus::Succeeded);
     CHECK(jobs[0].detail == "first");
-    CHECK(jobs[1].worker == "worker-two");
     CHECK(jobs[1].status == shard::JobStatus::Succeeded);
     CHECK(jobs[1].detail == "second");
+    CHECK(jobs[2].status == shard::JobStatus::Succeeded);
+    CHECK(jobs[2].detail == "third");
+    CHECK(jobs[0].worker == "worker-one");
+    CHECK(jobs[1].worker == "worker-two");
+    CHECK(!jobs[2].worker.empty());
     const auto workers = registry.workers();
     CHECK(workers[0].active_jobs == 0);
     CHECK(workers[1].active_jobs == 0);
@@ -309,17 +324,144 @@ void test_streaming_hooks_and_cancel()
     CHECK(!scheduler.cancel(job_id));
 }
 
+void test_queue_limit_and_queued_cancel()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+
+    std::mutex mutex;
+    std::condition_variable started_condition;
+    std::condition_variable release_condition;
+    bool started = false;
+    bool released = false;
+
+    shard::InferenceScheduler scheduler(
+        registry,
+        [&](const shard::WorkerRecord &,
+            std::string_view prompt,
+            std::uint32_t,
+            const shard::StreamHooks &) -> std::string
+        {
+            std::unique_lock lock(mutex);
+            started = true;
+            started_condition.notify_all();
+            release_condition.wait(lock, [&] { return released; });
+            return std::string(prompt);
+        },
+        0,
+        10,
+        1);
+
+    (void)scheduler.submit("first", 1);
+    {
+        std::unique_lock lock(mutex);
+        started_condition.wait(lock, [&] { return started; });
+    }
+    const std::uint64_t queued = scheduler.submit("second", 1);
+    expect_error([&] { (void)scheduler.submit("third", 1); }, "queue is full");
+    {
+        const auto jobs = scheduler.jobs();
+        CHECK(jobs.size() == 2);
+        CHECK(jobs[1].status == shard::JobStatus::Queued);
+    }
+    CHECK(scheduler.cancel(queued));
+    {
+        const auto jobs = scheduler.jobs();
+        CHECK(jobs[1].status == shard::JobStatus::Cancelled);
+        CHECK(jobs[1].detail == "cancelled before dispatch");
+    }
+    {
+        std::unique_lock lock(mutex);
+        released = true;
+    }
+    release_condition.notify_all();
+    scheduler.wait();
+    const auto jobs = scheduler.jobs();
+    CHECK(jobs.size() == 2);
+    CHECK(jobs[0].status == shard::JobStatus::Succeeded);
+    CHECK(jobs[1].status == shard::JobStatus::Cancelled);
+    CHECK(registry.workers().front().active_jobs == 0);
+}
+
+void test_worker_slots_allow_parallel_jobs()
+{
+    shard::WorkerRegistry registry;
+    shard::WorkerCapabilities capabilities;
+    capabilities.protocol_version = shard::kProtocolVersion;
+    capabilities.slots = 2;
+    capabilities.context_size = 2048;
+    capabilities.max_tokens = 256;
+    capabilities.streaming = true;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}, capabilities});
+
+    std::mutex mutex;
+    std::condition_variable started_condition;
+    std::condition_variable release_condition;
+    int started = 0;
+    int active = 0;
+    int peak = 0;
+    bool released = false;
+
+    shard::InferenceScheduler scheduler(registry,
+                                        [&](const shard::WorkerRecord &,
+                                            std::string_view prompt,
+                                            std::uint32_t,
+                                            const shard::StreamHooks &) -> std::string
+                                        {
+                                            std::unique_lock lock(mutex);
+                                            ++started;
+                                            ++active;
+                                            peak = std::max(peak, active);
+                                            started_condition.notify_all();
+                                            release_condition.wait(lock, [&] { return released; });
+                                            --active;
+                                            return std::string(prompt);
+                                        });
+
+    (void)scheduler.submit("first", 1);
+    (void)scheduler.submit("second", 1);
+    (void)scheduler.submit("third", 1);
+    {
+        std::unique_lock lock(mutex);
+        started_condition.wait(lock, [&] { return started == 2; });
+    }
+    CHECK(registry.workers().front().active_jobs == 2);
+    CHECK(!registry.workers().front().has_free_slot());
+    {
+        const auto jobs = scheduler.jobs();
+        CHECK(jobs.size() == 3);
+        CHECK(jobs[2].status == shard::JobStatus::Queued);
+    }
+    {
+        std::unique_lock lock(mutex);
+        released = true;
+    }
+    release_condition.notify_all();
+    scheduler.wait();
+
+    CHECK(peak == 2);
+    CHECK(registry.workers().front().active_jobs == 0);
+    const auto jobs = scheduler.jobs();
+    CHECK(jobs.size() == 3);
+    for (const auto &job : jobs)
+    {
+        CHECK(job.status == shard::JobStatus::Succeeded);
+    }
+}
+
 } // namespace
 
 int main()
 {
-    test_parallel_round_robin_and_busy_rejection();
+    test_parallel_round_robin_and_queueing();
     test_failure_classification();
     test_retry_on_worker_unavailable();
     test_retries_disabled();
     test_job_history_limit();
     test_running_jobs_are_not_evicted();
     test_streaming_hooks_and_cancel();
+    test_queue_limit_and_queued_cancel();
+    test_worker_slots_allow_parallel_jobs();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";

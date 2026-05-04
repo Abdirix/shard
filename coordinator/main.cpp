@@ -35,6 +35,7 @@ struct Options
     int lease_seconds = 0;
     int retries = 1;
     std::size_t job_history = 1000;
+    std::size_t queue_limit = 64;
 };
 
 std::mutex output_mutex;
@@ -55,7 +56,7 @@ void sleep_stoppable(std::chrono::milliseconds duration, const std::atomic_bool 
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
         << " [--listen HOST:PORT] [--timeout SECONDS] [--connect-timeout SECONDS]"
-           " [--lease SECONDS] [--retries N] [--job-history N]"
+           " [--lease SECONDS] [--retries N] [--job-history N] [--queue-limit N]"
            " --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
@@ -142,6 +143,15 @@ Options parse_options(int argc, char **argv)
                 throw std::invalid_argument("job history must be a positive number");
             }
             options.job_history = static_cast<std::size_t>(parsed);
+        }
+        else if (argument == "--queue-limit")
+        {
+            const auto parsed = parse_number(value, "queue limit");
+            if (parsed == 0)
+            {
+                throw std::invalid_argument("queue limit must be a positive number");
+            }
+            options.queue_limit = static_cast<std::size_t>(parsed);
         }
         else if (argument == "--cert")
         {
@@ -276,7 +286,8 @@ void list_workers(const shard::WorkerRegistry &registry)
     for (const auto &worker : workers)
     {
         std::cout << worker.identity << "  " << shard::format_endpoint(worker.endpoint) << "  "
-                  << (worker.has_free_slot() ? "ready" : "busy") << "  age "
+                  << (worker.has_free_slot() ? "ready" : "busy") << "  active "
+                  << worker.active_jobs << '/' << worker.capacity() << "  age "
                   << shard::worker_age(worker).count() << "s";
         if (!worker.capabilities.model.empty())
         {
@@ -466,7 +477,8 @@ int main(int argc, char **argv)
                 }
             },
             static_cast<std::size_t>(options.retries),
-            options.job_history);
+            options.job_history,
+            options.queue_limit);
         std::atomic_bool stop = false;
         std::thread registration_thread(registration_loop,
                                         listener.get(),
