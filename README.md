@@ -4,21 +4,27 @@ Shard is a small distributed inference runtime for sending GGUF model requests
 to workers on other machines. It keeps the protocol and scheduling logic
 explicit so the system can grow into a dedicated inference scheduler.
 
-## V2
+## V3
 
 - Workers register their callback address and capabilities (protocol version,
   model name, context size, slots, streaming support) with the coordinator.
 - Mutual TLS authenticates every coordinator and worker connection.
-- The coordinator schedules jobs across available workers in round-robin order.
-- One job runs per worker; requests are rejected immediately when all are busy.
+- The coordinator places jobs on the least-loaded compatible worker, using
+  advertised slot capacity and model/context limits.
+- Requests wait in a bounded queue (`--queue-limit`) instead of failing when all
+  workers are busy; queue overflow is rejected with a clear error.
+- A worker with `--slots N` creates N llama.cpp contexts over one loaded model,
+  so up to N requests decode concurrently on that host.
 - Workers load local GGUF models through a pinned llama.cpp revision.
 - Streaming requests deliver UTF-8 token chunks as they are generated, with a
   final chunk carrying completion or cancellation.
-- `cancel JOB_ID` stops a running stream: the coordinator closes the stream and
-  sends an explicit cancel request to the worker, which stops between tokens.
+- `cancel JOB_ID` stops a queued or running job; running streams receive an
+  explicit cancel request and stop between tokens.
+- `docker/docker-compose.yml` runs a coordinator and two workers with mounted
+  certificates and model weights.
 
-V2 is designed for a private LAN. It does not yet provide request queues,
-resource-aware placement, model partitioning, or Internet-facing hardening.
+V3 is designed for a private LAN. It does not yet provide model partitioning or
+Internet-facing hardening.
 
 ## Build and test
 
@@ -80,5 +86,12 @@ single-response behavior and still works with V1 workers.
   cannot be reached *before* the request is written (default 1).
 - `--job-history N` caps retained job records (default 1000; running jobs are
   never evicted).
+- `--queue-limit N` caps waiting jobs (default 64). Submit returns once the job
+  is queued; `jobs` shows `queued`, `running`, `succeeded`, `failed`, or
+  `cancelled`.
+- `--slots N` (worker) creates N inference contexts over one model. Advertised
+  capacity drives placement; jobs beyond total capacity wait in the queue.
+- `docker compose -f docker/docker-compose.yml up --build` runs the same
+  topology in containers (see [docker/README.md](docker/README.md)).
 
 See [docs/validation.md](docs/validation.md) for the two-machine V1 test.

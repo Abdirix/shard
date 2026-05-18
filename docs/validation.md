@@ -1,4 +1,4 @@
-# V2 two-machine validation
+# V3 two-machine validation
 
 Use `build-server` for the coordinator and one worker, and `test-server` for a
 second worker. Both workers need a readable GGUF model, but the model paths do
@@ -46,7 +46,16 @@ not need to match.
     `ready`.
 16. Submit `infer` to a V1 worker (if one is available) and confirm the legacy
     single-response path still works.
+17. With one worker at `--slots 2`, submit four requests back to back. Confirm
+    two run concurrently, `workers` shows `active 2/2`, and the rest wait as
+    `queued` until a slot frees.
+18. Submit more requests than `--queue-limit` and confirm the excess is rejected
+    with `job queue is full` while queued jobs still complete.
+19. Cancel a queued job and confirm it never reaches a worker; cancel a running
+    job and confirm it reports `cancelled`.
+20. Run the compose topology from `docker/README.md` and repeat steps 4, 5, and
+    14 against the containerized workers.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring
-V2 complete.
+V3 complete.
