@@ -4,6 +4,7 @@
 #include "common/protocol.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -16,6 +17,8 @@ std::string_view job_status_name(JobStatus status)
 {
     switch (status)
     {
+    case JobStatus::Queued:
+        return "queued";
     case JobStatus::Running:
         return "running";
     case JobStatus::Succeeded:
@@ -31,9 +34,10 @@ std::string_view job_status_name(JobStatus status)
 InferenceScheduler::InferenceScheduler(WorkerRegistry &registry,
                                        Callback callback,
                                        std::size_t retries,
-                                       std::size_t job_history_limit)
+                                       std::size_t job_history_limit,
+                                       std::size_t queue_limit)
     : registry_(registry), callback_(std::move(callback)), retries_(retries),
-      job_history_limit_(job_history_limit)
+      job_history_limit_(job_history_limit), queue_limit_(queue_limit)
 {
     if (!callback_)
     {
@@ -43,10 +47,36 @@ InferenceScheduler::InferenceScheduler(WorkerRegistry &registry,
     {
         throw std::invalid_argument("job history limit must be positive");
     }
+    if (queue_limit_ == 0)
+    {
+        throw std::invalid_argument("job queue limit must be positive");
+    }
+    dispatcher_ = std::thread(&InferenceScheduler::dispatch_loop, this);
 }
 
 InferenceScheduler::~InferenceScheduler()
 {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+        for (auto &job : queue_)
+        {
+            const auto snapshot = jobs_.find(job.id);
+            if (snapshot != jobs_.end())
+            {
+                snapshot->second.status = JobStatus::Cancelled;
+                snapshot->second.detail = "cancelled at shutdown";
+            }
+            cancel_flags_.erase(job.id);
+        }
+        queue_.clear();
+    }
+    work_.notify_all();
+    idle_.notify_all();
+    if (dispatcher_.joinable())
+    {
+        dispatcher_.join();
+    }
     wait();
 }
 
@@ -61,60 +91,74 @@ InferenceScheduler::submit(std::string prompt, std::uint32_t max_tokens, ChunkSi
     {
         throw std::invalid_argument("max tokens must be between 1 and 256");
     }
-    const auto worker = registry_.acquire_worker();
-    if (!worker)
-    {
-        if (registry_.workers().empty())
-        {
-            throw std::runtime_error("no workers are registered");
-        }
-        throw std::runtime_error("all registered workers are busy");
-    }
 
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     std::lock_guard lock(mutex_);
-    const std::uint64_t job_id = next_job_id_++;
-    const std::uint32_t request_id = next_request_id_++;
-    jobs_.emplace(job_id,
-                  JobSnapshot{job_id, worker->identity, JobStatus::Running, "inference running"});
+    if (queue_.size() >= queue_limit_)
+    {
+        throw std::runtime_error("job queue is full (" + std::to_string(queue_limit_) +
+                                 " waiting jobs)");
+    }
+    PendingJob job;
+    job.id = next_job_id_++;
+    job.request_id = next_request_id_++;
+    job.prompt = std::move(prompt);
+    job.max_tokens = max_tokens;
+    job.on_chunk = std::move(on_chunk);
+    job.cancelled = cancelled;
+    const std::uint64_t job_id = job.id;
+
+    jobs_.emplace(job_id, JobSnapshot{job_id, {}, JobStatus::Queued, "waiting for a worker"});
     cancel_flags_[job_id] = cancelled;
+    queue_.push_back(std::move(job));
     evict_history_locked();
-    ++active_jobs_;
-    try
-    {
-        std::thread thread(&InferenceScheduler::run,
-                           this,
-                           job_id,
-                           *worker,
-                           std::move(prompt),
-                           max_tokens,
-                           request_id,
-                           std::move(on_chunk),
-                           cancelled);
-        thread.detach();
-    }
-    catch (...)
-    {
-        --active_jobs_;
-        jobs_.erase(job_id);
-        cancel_flags_.erase(job_id);
-        registry_.release_worker(worker->identity, worker->fingerprint);
-        idle_.notify_all();
-        throw;
-    }
+    work_.notify_all();
     return job_id;
 }
 
 bool InferenceScheduler::cancel(std::uint64_t job_id)
 {
-    std::lock_guard lock(mutex_);
-    const auto flag = cancel_flags_.find(job_id);
-    if (flag == cancel_flags_.end())
+    bool changed = false;
     {
-        return false;
+        std::lock_guard lock(mutex_);
+        const auto job = jobs_.find(job_id);
+        if (job == jobs_.end())
+        {
+            return false;
+        }
+        if (job->second.status == JobStatus::Queued)
+        {
+            const auto queued =
+                std::find_if(queue_.begin(),
+                             queue_.end(),
+                             [&](const PendingJob &pending) { return pending.id == job_id; });
+            if (queued == queue_.end())
+            {
+                return false;
+            }
+            queue_.erase(queued);
+            job->second.status = JobStatus::Cancelled;
+            job->second.detail = "cancelled before dispatch";
+            cancel_flags_.erase(job_id);
+            changed = true;
+        }
+        else if (job->second.status == JobStatus::Running)
+        {
+            const auto flag = cancel_flags_.find(job_id);
+            if (flag == cancel_flags_.end())
+            {
+                return false;
+            }
+            flag->second->store(true);
+            changed = true;
+        }
     }
-    flag->second->store(true);
-    return true;
+    if (changed)
+    {
+        work_.notify_all();
+        idle_.notify_all();
+    }
+    return changed;
 }
 
 std::vector<JobSnapshot> InferenceScheduler::jobs() const
@@ -133,7 +177,89 @@ std::vector<JobSnapshot> InferenceScheduler::jobs() const
 void InferenceScheduler::wait()
 {
     std::unique_lock lock(mutex_);
-    idle_.wait(lock, [this] { return active_jobs_ == 0; });
+    idle_.wait(lock, [this] { return queue_.empty() && active_jobs_ == 0; });
+}
+
+void InferenceScheduler::notify_capacity()
+{
+    work_.notify_all();
+}
+
+void InferenceScheduler::dispatch_loop() noexcept
+{
+    std::unique_lock lock(mutex_);
+    while (true)
+    {
+        work_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+        if (stopping_)
+        {
+            return;
+        }
+
+        bool placed = false;
+        for (auto job = queue_.begin(); job != queue_.end();)
+        {
+            WorkerQuery query;
+            query.required_max_tokens = static_cast<std::uint16_t>(job->max_tokens);
+            auto worker = registry_.acquire_worker_matching(query);
+            if (!worker)
+            {
+                ++job;
+                continue;
+            }
+            PendingJob pending = std::move(*job);
+            job = queue_.erase(job);
+            start_job_locked(std::move(pending), *worker);
+            placed = true;
+            break;
+        }
+        if (!placed)
+        {
+            // A release or registration may free capacity; poll is a fallback
+            // because registration does not notify the scheduler.
+            (void)work_.wait_for(lock, std::chrono::milliseconds(100));
+        }
+    }
+}
+
+void InferenceScheduler::start_job_locked(PendingJob job, WorkerRecord worker)
+{
+    const auto snapshot = jobs_.find(job.id);
+    if (snapshot != jobs_.end())
+    {
+        snapshot->second.worker = worker.identity;
+        snapshot->second.status = JobStatus::Running;
+        snapshot->second.detail = "inference running";
+    }
+    ++active_jobs_;
+    try
+    {
+        std::thread thread(&InferenceScheduler::run,
+                           this,
+                           job.id,
+                           worker,
+                           std::move(job.prompt),
+                           job.max_tokens,
+                           job.request_id,
+                           std::move(job.on_chunk),
+                           job.cancelled);
+        thread.detach();
+    }
+    catch (...)
+    {
+        registry_.release_worker(worker.identity, worker.fingerprint);
+        if (snapshot != jobs_.end())
+        {
+            snapshot->second.status = JobStatus::Failed;
+            snapshot->second.detail = "could not start an inference thread";
+        }
+        cancel_flags_.erase(job.id);
+        if (active_jobs_ > 0)
+        {
+            --active_jobs_;
+        }
+        idle_.notify_all();
+    }
 }
 
 void InferenceScheduler::evict_history_locked()
@@ -143,7 +269,10 @@ void InferenceScheduler::evict_history_locked()
         const auto oldest = std::find_if(jobs_.begin(),
                                          jobs_.end(),
                                          [](const auto &entry)
-                                         { return entry.second.status != JobStatus::Running; });
+                                         {
+                                             return entry.second.status != JobStatus::Running &&
+                                                    entry.second.status != JobStatus::Queued;
+                                         });
         if (oldest == jobs_.end())
         {
             return;
@@ -182,6 +311,7 @@ void InferenceScheduler::finish_job(std::uint64_t job_id,
         evict_history_locked();
     }
     idle_.notify_all();
+    work_.notify_all();
 }
 
 void InferenceScheduler::run(std::uint64_t job_id,
@@ -196,6 +326,16 @@ void InferenceScheduler::run(std::uint64_t job_id,
     std::string detail;
     const StreamHooks hooks{
         request_id, std::move(on_chunk), [cancelled] { return cancelled->load(); }};
+    const auto release_current = [&]()
+    {
+        registry_.release_worker(worker.identity, worker.fingerprint);
+        notify_capacity();
+    };
+    const auto remove_current = [&]()
+    {
+        registry_.remove(worker.identity, worker.fingerprint);
+        notify_capacity();
+    };
     try
     {
         std::size_t attempt = 0;
@@ -203,7 +343,7 @@ void InferenceScheduler::run(std::uint64_t job_id,
         {
             if (cancelled->load())
             {
-                registry_.release_worker(worker.identity, worker.fingerprint);
+                release_current();
                 status = JobStatus::Cancelled;
                 detail = "cancelled before dispatch";
                 break;
@@ -211,19 +351,19 @@ void InferenceScheduler::run(std::uint64_t job_id,
             try
             {
                 detail = callback_(worker, prompt, max_tokens, hooks);
-                registry_.release_worker(worker.identity, worker.fingerprint);
+                release_current();
                 break;
             }
             catch (const StreamCancelled &)
             {
-                registry_.release_worker(worker.identity, worker.fingerprint);
+                release_current();
                 status = JobStatus::Cancelled;
                 detail = "cancelled";
                 break;
             }
             catch (const WorkerUnavailable &error)
             {
-                registry_.release_worker(worker.identity, worker.fingerprint);
+                release_current();
                 if (attempt >= retries_)
                 {
                     status = JobStatus::Failed;
@@ -231,11 +371,9 @@ void InferenceScheduler::run(std::uint64_t job_id,
                     break;
                 }
                 ++attempt;
-                auto next = registry_.acquire_worker(worker.identity);
-                if (!next)
-                {
-                    next = registry_.acquire_worker();
-                }
+                const WorkerQuery query{
+                    {}, 0, static_cast<std::uint16_t>(max_tokens), worker.identity};
+                auto next = registry_.acquire_worker_matching(query);
                 if (!next)
                 {
                     status = JobStatus::Failed;
@@ -248,21 +386,21 @@ void InferenceScheduler::run(std::uint64_t job_id,
             }
             catch (const RemoteWorkerError &error)
             {
-                registry_.release_worker(worker.identity, worker.fingerprint);
+                release_current();
                 status = JobStatus::Failed;
                 detail = "worker error: " + std::string(error.what());
                 break;
             }
             catch (const std::exception &error)
             {
-                registry_.remove(worker.identity, worker.fingerprint);
+                remove_current();
                 status = JobStatus::Failed;
                 detail = "transport error: " + std::string(error.what());
                 break;
             }
             catch (...)
             {
-                registry_.remove(worker.identity, worker.fingerprint);
+                remove_current();
                 status = JobStatus::Failed;
                 detail = "transport error: unknown failure";
                 break;

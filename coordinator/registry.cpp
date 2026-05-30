@@ -7,6 +7,36 @@
 namespace shard
 {
 
+namespace
+{
+
+bool matches_query(const WorkerRecord &worker, const WorkerQuery &query)
+{
+    if (!query.excluded_identity.empty() && worker.identity == query.excluded_identity)
+    {
+        return false;
+    }
+    if (!worker.has_free_slot())
+    {
+        return false;
+    }
+    if (!query.required_model.empty() && worker.capabilities.model != query.required_model)
+    {
+        return false;
+    }
+    if (query.min_context > 0 && worker.capabilities.context_size < query.min_context)
+    {
+        return false;
+    }
+    if (query.required_max_tokens > 0 && worker.capabilities.max_tokens < query.required_max_tokens)
+    {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 RegistrationResult WorkerRegistry::register_worker(WorkerRecord worker)
 {
     std::lock_guard lock(mutex_);
@@ -59,23 +89,48 @@ std::optional<WorkerRecord> WorkerRegistry::first_worker() const
 
 std::optional<WorkerRecord> WorkerRegistry::acquire_worker(std::string_view excluded_identity)
 {
+    return acquire_worker_matching(WorkerQuery{{}, 0, 0, excluded_identity});
+}
+
+std::optional<WorkerRecord> WorkerRegistry::acquire_worker_matching(const WorkerQuery &query)
+{
     std::lock_guard lock(mutex_);
     if (workers_.empty())
     {
         return std::nullopt;
     }
+    std::optional<std::size_t> best;
     for (std::size_t offset = 0; offset < workers_.size(); ++offset)
     {
         const std::size_t index = (next_worker_ + offset) % workers_.size();
-        if (!workers_[index].busy &&
-            (excluded_identity.empty() || workers_[index].identity != excluded_identity))
+        if (!matches_query(workers_[index], query))
         {
-            workers_[index].busy = true;
-            next_worker_ = (index + 1) % workers_.size();
-            return workers_[index];
+            continue;
+        }
+        if (!best || workers_[index].active_jobs < workers_[*best].active_jobs)
+        {
+            best = index;
         }
     }
-    return std::nullopt;
+    if (!best)
+    {
+        return std::nullopt;
+    }
+    WorkerRecord &selected = workers_[*best];
+    ++selected.active_jobs;
+    next_worker_ = (*best + 1) % workers_.size();
+    return selected;
+}
+
+std::size_t WorkerRegistry::active_job_count() const
+{
+    std::lock_guard lock(mutex_);
+    std::size_t total = 0;
+    for (const auto &worker : workers_)
+    {
+        total += worker.active_jobs;
+    }
+    return total;
 }
 
 void WorkerRegistry::release_worker(std::string_view identity, std::string_view fingerprint)
@@ -86,9 +141,9 @@ void WorkerRegistry::release_worker(std::string_view identity, std::string_view 
         workers_.end(),
         [&](const WorkerRecord &candidate)
         { return candidate.identity == identity && candidate.fingerprint == fingerprint; });
-    if (worker != workers_.end())
+    if (worker != workers_.end() && worker->active_jobs > 0)
     {
-        worker->busy = false;
+        --worker->active_jobs;
     }
 }
 

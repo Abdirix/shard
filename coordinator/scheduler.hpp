@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -20,6 +21,7 @@ namespace shard
 
 enum class JobStatus
 {
+    Queued,
     Running,
     Succeeded,
     Failed,
@@ -45,7 +47,8 @@ public:
     InferenceScheduler(WorkerRegistry &registry,
                        Callback callback,
                        std::size_t retries = 1,
-                       std::size_t job_history_limit = 1000);
+                       std::size_t job_history_limit = 1000,
+                       std::size_t queue_limit = 64);
     ~InferenceScheduler();
 
     InferenceScheduler(const InferenceScheduler &) = delete;
@@ -53,13 +56,27 @@ public:
 
     [[nodiscard]] std::uint64_t
     submit(std::string prompt, std::uint32_t max_tokens, ChunkSink on_chunk = {});
-    // Requests cancellation of a running job. Returns false for unknown or
-    // already finished jobs.
+    // Requests cancellation of a queued or running job. Returns false for
+    // unknown or already finished jobs.
     [[nodiscard]] bool cancel(std::uint64_t job_id);
     [[nodiscard]] std::vector<JobSnapshot> jobs() const;
+    // Waits until the queue is empty and no job is running.
     void wait();
 
 private:
+    struct PendingJob
+    {
+        std::uint64_t id = 0;
+        std::uint32_t request_id = 0;
+        std::string prompt;
+        std::uint32_t max_tokens = 0;
+        ChunkSink on_chunk;
+        std::shared_ptr<std::atomic_bool> cancelled;
+    };
+
+    void dispatch_loop() noexcept;
+    void start_job_locked(PendingJob job, WorkerRecord worker);
+    void notify_capacity();
     void run(std::uint64_t job_id,
              WorkerRecord worker,
              std::string prompt,
@@ -75,11 +92,16 @@ private:
     Callback callback_;
     std::size_t retries_;
     std::size_t job_history_limit_;
+    std::size_t queue_limit_;
     mutable std::mutex mutex_;
     std::condition_variable idle_;
+    std::condition_variable work_;
     std::map<std::uint64_t, JobSnapshot> jobs_;
     std::map<std::uint64_t, std::shared_ptr<std::atomic_bool>> cancel_flags_;
+    std::deque<PendingJob> queue_;
+    std::thread dispatcher_;
     std::size_t active_jobs_ = 0;
+    bool stopping_ = false;
     std::uint64_t next_job_id_ = 1;
     std::uint32_t next_request_id_ = 1;
 };

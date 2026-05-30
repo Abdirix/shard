@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+# CPU worker image. The llama.cpp revision must match flake.nix.
+FROM ubuntu:24.04 AS build
+
+ARG LLAMA_CPP_REF=b9190
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        git \
+        libssl-dev \
+        ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp /opt/llama.cpp \
+    && cd /opt/llama.cpp \
+    && git checkout "${LLAMA_CPP_REF}"
+
+WORKDIR /src
+COPY CMakeLists.txt LICENSE README.md ./
+COPY common ./common
+COPY coordinator ./coordinator
+COPY docs ./docs
+COPY scripts ./scripts
+COPY tests ./tests
+COPY worker ./worker
+
+RUN cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSHARD_BUILD_TESTS=OFF \
+        -DSHARD_BUILD_WORKER=ON \
+        -DLLAMA_CPP_SOURCE=/opt/llama.cpp \
+    && cmake --build build --target shard-worker
+
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libgomp1 \
+        libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 shard
+
+COPY --from=build /src/build/shard-worker /usr/local/bin/shard-worker
+
+USER shard
+WORKDIR /home/shard
+EXPOSE 9001
+ENTRYPOINT ["/usr/local/bin/shard-worker"]

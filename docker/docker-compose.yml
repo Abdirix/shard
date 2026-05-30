@@ -1,0 +1,83 @@
+name: shard
+
+# Generate certificates with `nix run path:.#generate-certs -- certs` first and
+# place the GGUF model in ./models (or set SHARD_MODEL_DIR).
+# Worker callback addresses are derived from the source IP seen by the
+# coordinator, so the compose network must be able to route between services.
+
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.coordinator
+    command:
+      - --listen
+      - 0.0.0.0:9000
+      - --lease
+      - "60"
+      - --queue-limit
+      - "32"
+      - --cert
+      - /certs/shard-coordinator.crt
+      - --key
+      - /certs/shard-coordinator.key
+      - --ca
+      - /certs/ca.crt
+    ports:
+      - "9000:9000"
+    volumes:
+      - ../certs:/certs:ro
+
+  worker-one:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    command:
+      - --model
+      - /models/model.gguf
+      - --coordinator
+      - coordinator:9000
+      - --listen
+      - 0.0.0.0:9001
+      - --slots
+      - "1"
+      - --heartbeat
+      - "20"
+      - --cert
+      - /certs/worker-one.crt
+      - --key
+      - /certs/worker-one.key
+      - --ca
+      - /certs/ca.crt
+    volumes:
+      - ../certs:/certs:ro
+      - ${SHARD_MODEL_DIR:-../models}:/models:ro
+    depends_on:
+      - coordinator
+
+  worker-two:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    command:
+      - --model
+      - /models/model.gguf
+      - --coordinator
+      - coordinator:9000
+      - --listen
+      - 0.0.0.0:9002
+      - --slots
+      - "1"
+      - --heartbeat
+      - "20"
+      - --cert
+      - /certs/worker-two.crt
+      - --key
+      - /certs/worker-two.key
+      - --ca
+      - /certs/ca.crt
+    volumes:
+      - ../certs:/certs:ro
+      - ${SHARD_MODEL_DIR:-../models}:/models:ro
+    depends_on:
+      - coordinator

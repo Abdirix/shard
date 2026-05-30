@@ -36,8 +36,15 @@ std::size_t complete_utf8_prefix(std::string_view text)
 
 } // namespace
 
-InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_size, int threads)
+InferenceEngine::InferenceEngine(std::string model_path,
+                                 std::uint32_t context_size,
+                                 int threads,
+                                 std::uint32_t slots)
 {
+    if (slots == 0)
+    {
+        throw std::invalid_argument("inference slots must be positive");
+    }
     llama_backend_init();
     backend_initialized_ = true;
     try
@@ -67,19 +74,26 @@ InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_s
         context_params.n_threads = threads;
         context_params.n_threads_batch = threads;
         context_params.no_perf = true;
-        context_ = llama_init_from_model(model_, context_params);
-        if (context_ == nullptr)
+        contexts_.reserve(slots);
+        busy_.assign(slots, false);
+        for (std::uint32_t slot = 0; slot < slots; ++slot)
         {
-            throw std::runtime_error("could not create llama.cpp inference context");
+            llama_context *context = llama_init_from_model(model_, context_params);
+            if (context == nullptr)
+            {
+                throw std::runtime_error("could not create llama.cpp inference context " +
+                                         std::to_string(slot + 1) + " of " + std::to_string(slots));
+            }
+            contexts_.push_back(context);
         }
     }
     catch (...)
     {
-        if (context_ != nullptr)
+        for (llama_context *context : contexts_)
         {
-            llama_free(context_);
-            context_ = nullptr;
+            llama_free(context);
         }
+        contexts_.clear();
         if (model_ != nullptr)
         {
             llama_model_free(model_);
@@ -93,9 +107,9 @@ InferenceEngine::InferenceEngine(std::string model_path, std::uint32_t context_s
 
 InferenceEngine::~InferenceEngine()
 {
-    if (context_ != nullptr)
+    for (llama_context *context : contexts_)
     {
-        llama_free(context_);
+        llama_free(context);
     }
     if (model_ != nullptr)
     {
@@ -109,7 +123,24 @@ InferenceEngine::~InferenceEngine()
 
 std::uint32_t InferenceEngine::context_size() const noexcept
 {
-    return context_ == nullptr ? 0U : llama_n_ctx(context_);
+    return contexts_.empty() ? 0U : llama_n_ctx(contexts_.front());
+}
+
+std::uint32_t InferenceEngine::slot_count() const noexcept
+{
+    return static_cast<std::uint32_t>(contexts_.size());
+}
+
+void InferenceEngine::release_slot(std::size_t index) noexcept
+{
+    {
+        std::lock_guard lock(slots_mutex_);
+        if (index < busy_.size())
+        {
+            busy_[index] = false;
+        }
+    }
+    slots_cv_.notify_one();
 }
 
 std::string InferenceEngine::generate(std::string_view prompt,
@@ -125,6 +156,42 @@ std::string InferenceEngine::generate(std::string_view prompt,
     {
         throw std::invalid_argument("max_tokens must be between 1 and 256");
     }
+
+    std::size_t slot = busy_.size();
+    {
+        std::unique_lock lock(slots_mutex_);
+        while (true)
+        {
+            if (cancelled && cancelled())
+            {
+                throw GenerationCancelled();
+            }
+            for (std::size_t index = 0; index < busy_.size(); ++index)
+            {
+                if (!busy_[index])
+                {
+                    slot = index;
+                    busy_[index] = true;
+                    break;
+                }
+            }
+            if (slot != busy_.size())
+            {
+                break;
+            }
+            slots_cv_.wait_for(lock, std::chrono::milliseconds(50));
+        }
+    }
+    struct SlotGuard
+    {
+        InferenceEngine *engine;
+        std::size_t index;
+        ~SlotGuard()
+        {
+            engine->release_slot(index);
+        }
+    } slot_guard{this, slot};
+    llama_context *context = contexts_[slot];
 
     const llama_vocab *vocab = llama_model_get_vocab(model_);
     const int required = llama_tokenize(
@@ -155,7 +222,7 @@ std::string InferenceEngine::generate(std::string_view prompt,
         throw std::invalid_argument("prompt and requested output exceed model context capacity");
     }
 
-    llama_memory_clear(llama_get_memory(context_), true);
+    llama_memory_clear(llama_get_memory(context), true);
     llama_sampler *sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     if (sampler == nullptr)
     {
@@ -175,7 +242,7 @@ std::string InferenceEngine::generate(std::string_view prompt,
     llama_token generated_token = LLAMA_TOKEN_NULL;
     if (llama_model_has_encoder(model_))
     {
-        if (llama_encode(context_, batch) != 0)
+        if (llama_encode(context, batch) != 0)
         {
             throw std::runtime_error("llama.cpp failed to encode the prompt");
         }
@@ -195,13 +262,13 @@ std::string InferenceEngine::generate(std::string_view prompt,
         {
             throw GenerationCancelled();
         }
-        const int decode_result = llama_decode(context_, batch);
+        const int decode_result = llama_decode(context, batch);
         if (decode_result != 0)
         {
             throw std::runtime_error("llama.cpp decode failed with code " +
                                      std::to_string(decode_result));
         }
-        generated_token = llama_sampler_sample(sampler, context_, -1);
+        generated_token = llama_sampler_sample(sampler, context, -1);
         if (llama_vocab_is_eog(vocab, generated_token))
         {
             break;

@@ -1,11 +1,14 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct llama_context;
 struct llama_model;
@@ -28,7 +31,12 @@ public:
 class InferenceEngine
 {
 public:
-    InferenceEngine(std::string model_path, std::uint32_t context_size, int threads);
+    // slots controls how many requests can decode concurrently. Each slot owns
+    // its own llama.cpp context and KV cache; the model weights are shared.
+    InferenceEngine(std::string model_path,
+                    std::uint32_t context_size,
+                    int threads,
+                    std::uint32_t slots = 1);
     ~InferenceEngine();
 
     InferenceEngine(const InferenceEngine &) = delete;
@@ -40,10 +48,16 @@ public:
                                        const TokenCallback &on_piece = {},
                                        const CancelCheck &cancelled = {});
     [[nodiscard]] std::uint32_t context_size() const noexcept;
+    [[nodiscard]] std::uint32_t slot_count() const noexcept;
 
 private:
+    void release_slot(std::size_t index) noexcept;
+
     llama_model *model_ = nullptr;
-    llama_context *context_ = nullptr;
+    std::vector<llama_context *> contexts_;
+    std::vector<bool> busy_;
+    std::mutex slots_mutex_;
+    std::condition_variable slots_cv_;
     bool backend_initialized_ = false;
 };
 

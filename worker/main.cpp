@@ -41,6 +41,7 @@ struct Options
     shard::Endpoint coordinator{"", 0};
     shard::TlsCredentials tls;
     std::uint32_t context_size = 2048;
+    std::uint32_t slots = 1;
     int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
     int timeout_seconds = 300;
     int heartbeat_seconds = 30;
@@ -80,7 +81,7 @@ unsigned long parse_number(std::string_view text, std::string_view name)
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
         << " --model FILE.gguf --coordinator HOST:PORT [--listen HOST:PORT]"
-           " [--context TOKENS] [--threads N] [--heartbeat SECONDS]"
+           " [--context TOKENS] [--slots N] [--threads N] [--heartbeat SECONDS]"
            " [--timeout SECONDS] [--once] --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
@@ -125,6 +126,15 @@ Options parse_options(int argc, char **argv)
                 throw std::invalid_argument("context must be a positive 32-bit value");
             }
             options.context_size = static_cast<std::uint32_t>(parsed);
+        }
+        else if (argument == "--slots")
+        {
+            const auto parsed = parse_number(value, "slots");
+            if (parsed == 0 || parsed > 64)
+            {
+                throw std::invalid_argument("slots must be between 1 and 64");
+            }
+            options.slots = static_cast<std::uint32_t>(parsed);
         }
         else if (argument == "--threads")
         {
@@ -232,7 +242,6 @@ struct WorkerState
     }
 
     shard::InferenceEngine &engine;
-    std::mutex inference_mutex;
     CancelRegistry cancels;
 };
 
@@ -255,7 +264,6 @@ void serve_stream(shard::ByteStream &stream,
                   WorkerState &state,
                   const shard::StreamRequest &request)
 {
-    std::lock_guard inference_lock(state.inference_mutex);
     std::uint32_t sequence = 0;
     const auto send_chunk = [&](std::string_view text, bool final, bool cancelled)
     {
@@ -296,7 +304,6 @@ void serve_connection(shard::ByteStream &stream, WorkerState &state)
             return;
         }
         const shard::InferRequest request = shard::parse_infer_request(message);
-        std::lock_guard inference_lock(state.inference_mutex);
         const std::string output = state.engine.generate(request.prompt, request.max_tokens);
         shard::send_message(stream,
                             shard::make_text_message(shard::MessageType::InferResponse, output));
@@ -314,7 +321,7 @@ shard::Message registration_message(const Options &options,
 {
     shard::WorkerCapabilities capabilities;
     capabilities.protocol_version = shard::kProtocolVersion;
-    capabilities.slots = 1;
+    capabilities.slots = static_cast<std::uint16_t>(options.slots);
     capabilities.context_size = engine.context_size();
     capabilities.max_tokens = static_cast<std::uint16_t>(shard::kMaxGenerationTokens);
     capabilities.streaming = true;
@@ -403,8 +410,10 @@ int main(int argc, char **argv)
         sigaction(SIGTERM, &action, nullptr);
 
         std::cout << "[INFO] Loading model " << options.model_path << '\n';
-        shard::InferenceEngine engine(options.model_path, options.context_size, options.threads);
-        std::cout << "[INFO] Model loaded (context " << engine.context_size() << ")\n";
+        shard::InferenceEngine engine(
+            options.model_path, options.context_size, options.threads, options.slots);
+        std::cout << "[INFO] Model loaded (context " << engine.context_size() << ", slots "
+                  << engine.slot_count() << ")\n";
         shard::TlsContext callback_tls(shard::TlsRole::Server, options.tls);
         shard::TlsContext registration_tls(shard::TlsRole::Client, options.tls);
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);

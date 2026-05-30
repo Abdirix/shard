@@ -20,20 +20,36 @@ struct WorkerRecord
     std::string fingerprint;
     Endpoint endpoint;
     WorkerCapabilities capabilities;
-    bool busy = false;
+    std::size_t active_jobs = 0;
     std::chrono::steady_clock::time_point last_seen = std::chrono::steady_clock::now();
 
     WorkerRecord() = default;
     WorkerRecord(std::string id,
                  std::string certificate_fingerprint,
                  Endpoint worker_endpoint,
-                 WorkerCapabilities worker_capabilities = {},
-                 bool worker_busy = false)
+                 WorkerCapabilities worker_capabilities = {})
         : identity(std::move(id)), fingerprint(std::move(certificate_fingerprint)),
-          endpoint(std::move(worker_endpoint)), capabilities(std::move(worker_capabilities)),
-          busy(worker_busy)
+          endpoint(std::move(worker_endpoint)), capabilities(std::move(worker_capabilities))
     {
     }
+
+    [[nodiscard]] std::size_t capacity() const noexcept
+    {
+        return capabilities.slots == 0 ? 1 : capabilities.slots;
+    }
+    [[nodiscard]] bool has_free_slot() const noexcept
+    {
+        return active_jobs < capacity();
+    }
+};
+
+// Placement constraints for a job. Empty or zero values match any worker.
+struct WorkerQuery
+{
+    std::string_view required_model;
+    std::uint32_t min_context = 0;
+    std::uint16_t required_max_tokens = 0;
+    std::string_view excluded_identity;
 };
 
 // Age of a registry record at the time of the call.
@@ -55,6 +71,11 @@ public:
     // failed job to another ready worker).
     [[nodiscard]] std::optional<WorkerRecord>
     acquire_worker(std::string_view excluded_identity = {});
+    // As above, but also applies model/context/token constraints and chooses
+    // the least-loaded matching worker.
+    [[nodiscard]] std::optional<WorkerRecord> acquire_worker_matching(const WorkerQuery &query);
+    // Number of jobs currently holding a slot on any worker.
+    [[nodiscard]] std::size_t active_job_count() const;
     void release_worker(std::string_view identity, std::string_view fingerprint);
     void remove(std::string_view identity, std::string_view fingerprint);
     [[nodiscard]] std::vector<WorkerRecord> prune_expired(std::chrono::seconds lease);

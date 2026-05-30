@@ -93,12 +93,68 @@ void test_last_seen_and_lease_pruning()
     CHECK(registry.workers().empty());
 }
 
+void test_capacity_and_matching()
+{
+    shard::WorkerRegistry registry;
+    shard::WorkerCapabilities small;
+    small.protocol_version = shard::kProtocolVersion;
+    small.slots = 2;
+    small.context_size = 2048;
+    small.max_tokens = 128;
+    small.model = "small.gguf";
+    (void)registry.register_worker({"worker-small", "small", {"10.0.0.2", 9001}, small});
+
+    shard::WorkerCapabilities large;
+    large.protocol_version = shard::kProtocolVersion;
+    large.slots = 1;
+    large.context_size = 8192;
+    large.max_tokens = 256;
+    large.model = "large.gguf";
+    (void)registry.register_worker({"worker-large", "large", {"10.0.0.3", 9002}, large});
+
+    // Least-loaded placement spreads the first two jobs across both workers.
+    const auto first = registry.acquire_worker_matching({});
+    const auto second = registry.acquire_worker_matching({});
+    CHECK(first.has_value());
+    CHECK(second.has_value());
+    CHECK(first->identity != second->identity);
+    CHECK(registry.active_job_count() == 2);
+
+    // The small worker has a second slot; the large worker is full.
+    const auto third = registry.acquire_worker_matching({});
+    CHECK(third.has_value());
+    CHECK(third->identity == "worker-small");
+    CHECK(registry.active_job_count() == 3);
+    CHECK(!registry.acquire_worker_matching({}).has_value());
+
+    // Model and context constraints select a compatible worker.
+    CHECK(!registry.acquire_worker_matching({"large.gguf", 4096, 256, {}}).has_value());
+    registry.release_worker("worker-large", "large");
+    const auto large_worker = registry.acquire_worker_matching({"large.gguf", 4096, 256, {}});
+    CHECK(large_worker.has_value());
+    CHECK(large_worker->identity == "worker-large");
+    CHECK(registry.active_job_count() == 3);
+
+    // Requests larger than a worker's advertised token limit do not match it.
+    registry.release_worker("worker-small", "small");
+    registry.release_worker("worker-small", "small");
+    registry.release_worker("worker-large", "large");
+    const auto big = registry.acquire_worker_matching({{}, 0, 200, {}});
+    CHECK(big.has_value());
+    CHECK(big->identity == "worker-large");
+    CHECK(registry.active_job_count() == 1);
+
+    registry.release_worker("worker-large", "large");
+    CHECK(registry.active_job_count() == 0);
+}
+
 } // namespace
 
 int main()
 {
     test_registration_lifecycle();
     test_last_seen_and_lease_pruning();
+    test_capacity_and_matching();
     if (failures != 0)
     {
         std::cerr << failures << " registry test(s) failed\n";
