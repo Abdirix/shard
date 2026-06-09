@@ -14,6 +14,7 @@ find_package(OpenSSL REQUIRED)
 add_library(shard_common
     common/protocol.cpp
     common/network.cpp
+    common/partition.cpp
     common/tls.cpp
 )
 target_include_directories(shard_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -75,6 +76,11 @@ if(SHARD_BUILD_TESTS)
     target_compile_options(protocol-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME protocol COMMAND protocol-tests)
 
+    add_executable(partition-tests tests/partition_test.cpp)
+    target_link_libraries(partition-tests PRIVATE shard_common)
+    target_compile_options(partition-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME partition COMMAND partition-tests)
+
     add_executable(network-tests tests/network_test.cpp)
     target_link_libraries(network-tests PRIVATE shard_common)
     target_compile_options(network-tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -107,6 +113,6 @@ if(SHARD_BUILD_TESTS)
         COMMAND registration-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
     set_tests_properties(registration PROPERTIES FIXTURES_REQUIRED tls_certificates)
 
-    set_tests_properties(protocol network registry scheduler tls-certificates tls registration
+    set_tests_properties(protocol partition network registry scheduler tls-certificates tls registration
         PROPERTIES TIMEOUT 10)
 endif()
