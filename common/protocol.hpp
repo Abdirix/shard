@@ -13,7 +13,7 @@ namespace shard
 inline constexpr std::size_t kHeaderSize = 5;
 inline constexpr std::uint32_t kMaxPayloadSize = 1024U * 1024U;
 inline constexpr std::uint32_t kMaxGenerationTokens = 256;
-inline constexpr std::uint8_t kProtocolVersion = 2;
+inline constexpr std::uint8_t kProtocolVersion = 3;
 inline constexpr std::size_t kMaxModelNameLength = 64;
 
 enum class MessageType : std::uint8_t
@@ -39,6 +39,13 @@ struct WorkerCapabilities
     std::uint32_t context_size = 0;
     std::uint16_t max_tokens = static_cast<std::uint16_t>(kMaxGenerationTokens);
     bool streaming = false;
+    // Partitioning metadata. A regular worker leaves these zero. A pipeline
+    // stage owns the inclusive layer range [first_layer, last_layer] of a
+    // model with model_layers total layers.
+    std::uint32_t model_layers = 0;
+    std::uint32_t first_layer = 0;
+    std::uint32_t last_layer = 0;
+    bool partitioning = false;
     std::string model;
 };
 

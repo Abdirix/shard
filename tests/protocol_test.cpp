@@ -235,6 +235,36 @@ void test_capabilities_and_stream_messages()
     CHECK(decoded.capabilities.max_tokens == 128);
     CHECK(decoded.capabilities.streaming);
     CHECK(decoded.capabilities.model == capabilities.model);
+    CHECK(!decoded.capabilities.partitioning);
+    CHECK(decoded.capabilities.model_layers == 0);
+
+    shard::WorkerCapabilities stage;
+    stage.protocol_version = shard::kProtocolVersion;
+    stage.slots = 1;
+    stage.context_size = 4096;
+    stage.max_tokens = 64;
+    stage.streaming = true;
+    stage.model = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+    stage.partitioning = true;
+    stage.model_layers = 24;
+    stage.first_layer = 8;
+    stage.last_layer = 15;
+    const shard::WorkerRegistration stage_decoded = shard::parse_worker_registration_message(
+        shard::make_worker_registration(9124, stage));
+    CHECK(stage_decoded.capabilities.partitioning);
+    CHECK(stage_decoded.capabilities.model_layers == 24);
+    CHECK(stage_decoded.capabilities.first_layer == 8);
+    CHECK(stage_decoded.capabilities.last_layer == 15);
+
+    shard::WorkerCapabilities bad_range = stage;
+    bad_range.last_layer = 24;
+    expect_error(
+        [&] { (void)shard::make_worker_registration(9124, bad_range); }, "outside the model");
+    shard::WorkerCapabilities bad_non_partition = stage;
+    bad_non_partition.partitioning = false;
+    expect_error(
+        [&] { (void)shard::make_worker_registration(9124, bad_non_partition); },
+        "must not advertise");
 
     // Legacy two-byte registration still decodes with v1 defaults.
     const shard::WorkerRegistration legacy =

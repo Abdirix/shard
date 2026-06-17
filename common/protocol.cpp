@@ -14,6 +14,12 @@ namespace shard
 namespace
 {
 
+// callback port + protocol version + slots + context size + max tokens +
+// flags + model length
+constexpr std::size_t kRegistrationPrefixSize = 14;
+// model layers + first layer + last layer + partition flags
+constexpr std::size_t kPartitionSuffixSize = 13;
+
 [[noreturn]] void throw_io_error(std::string_view operation)
 {
     if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -251,6 +257,23 @@ Message make_worker_registration(std::uint16_t callback_port,
     {
         throw ProtocolError("worker model name is not valid UTF-8");
     }
+    if (capabilities.partitioning)
+    {
+        if (capabilities.model_layers == 0)
+        {
+            throw ProtocolError("partitioning worker must advertise a positive layer count");
+        }
+        if (capabilities.last_layer < capabilities.first_layer ||
+            capabilities.last_layer >= capabilities.model_layers)
+        {
+            throw ProtocolError("partitioning worker layer range is outside the model");
+        }
+    }
+    else if (capabilities.model_layers != 0 || capabilities.first_layer != 0 ||
+             capabilities.last_layer != 0)
+    {
+        throw ProtocolError("non-partitioning worker must not advertise a layer range");
+    }
 
     const std::uint16_t network_port = htons(callback_port);
     const std::uint16_t network_slots = htons(capabilities.slots);
@@ -259,9 +282,14 @@ Message make_worker_registration(std::uint16_t callback_port,
     const std::uint16_t network_model_size =
         htons(static_cast<std::uint16_t>(capabilities.model.size()));
     const std::uint8_t flags = capabilities.streaming ? 0x01U : 0x00U;
+    const std::uint32_t network_layers = htonl(capabilities.model_layers);
+    const std::uint32_t network_first = htonl(capabilities.first_layer);
+    const std::uint32_t network_last = htonl(capabilities.last_layer);
+    const std::uint8_t partition_flags = capabilities.partitioning ? 0x01U : 0x00U;
 
     Message message{MessageType::RegisterWorker, {}};
-    message.payload.resize(14 + capabilities.model.size());
+    message.payload.resize(kRegistrationPrefixSize + capabilities.model.size() +
+                           kPartitionSuffixSize);
     std::uint8_t *cursor = message.payload.data();
     std::memcpy(cursor, &network_port, sizeof(network_port));
     cursor += sizeof(network_port);
@@ -278,7 +306,15 @@ Message make_worker_registration(std::uint16_t callback_port,
     if (!capabilities.model.empty())
     {
         std::memcpy(cursor, capabilities.model.data(), capabilities.model.size());
+        cursor += capabilities.model.size();
     }
+    std::memcpy(cursor, &network_layers, sizeof(network_layers));
+    cursor += sizeof(network_layers);
+    std::memcpy(cursor, &network_first, sizeof(network_first));
+    cursor += sizeof(network_first);
+    std::memcpy(cursor, &network_last, sizeof(network_last));
+    cursor += sizeof(network_last);
+    *cursor++ = partition_flags;
     return message;
 }
 
@@ -300,7 +336,7 @@ WorkerRegistration parse_worker_registration_message(const Message &message)
         // Legacy peers advertise nothing: one slot and the classic response path.
         return {callback_port, WorkerCapabilities{}};
     }
-    if (message.payload.size() < 14)
+    if (message.payload.size() < kRegistrationPrefixSize)
     {
         throw ProtocolError("REGISTER_WORKER must contain a callback port or a v2 payload");
     }
@@ -315,7 +351,8 @@ WorkerRegistration parse_worker_registration_message(const Message &message)
         throw ProtocolError("worker callback port must be between 1 and 65535");
     }
     registration.capabilities.protocol_version = *cursor++;
-    if (registration.capabilities.protocol_version != kProtocolVersion)
+    if (registration.capabilities.protocol_version < 2 ||
+        registration.capabilities.protocol_version > kProtocolVersion)
     {
         throw ProtocolError("unsupported worker protocol version");
     }
@@ -354,14 +391,65 @@ WorkerRegistration parse_worker_registration_message(const Message &message)
     {
         throw ProtocolError("worker model name is too long");
     }
-    if (message.payload.size() != 14 + model_size)
+    const std::size_t base_size = kRegistrationPrefixSize + model_size;
+    if (message.payload.size() < base_size)
+    {
+        throw ProtocolError("REGISTER_WORKER payload is shorter than its model name");
+    }
+    const std::size_t suffix_size = message.payload.size() - base_size;
+    if (suffix_size != 0 && suffix_size != kPartitionSuffixSize)
     {
         throw ProtocolError("REGISTER_WORKER payload size does not match its model name");
+    }
+    if (suffix_size != 0 && registration.capabilities.protocol_version < 3)
+    {
+        throw ProtocolError("partition metadata requires protocol version 3");
+    }
+    if (registration.capabilities.protocol_version >= 3 && suffix_size == 0)
+    {
+        throw ProtocolError("protocol version 3 registration is missing partition metadata");
     }
     registration.capabilities.model.assign(reinterpret_cast<const char *>(cursor), model_size);
     if (!is_valid_utf8(registration.capabilities.model))
     {
         throw ProtocolError("worker model name is not valid UTF-8");
+    }
+    if (suffix_size == kPartitionSuffixSize)
+    {
+        cursor += model_size;
+        std::uint32_t network_layers = 0;
+        std::uint32_t network_first = 0;
+        std::uint32_t network_last = 0;
+        std::memcpy(&network_layers, cursor, sizeof(network_layers));
+        cursor += sizeof(network_layers);
+        std::memcpy(&network_first, cursor, sizeof(network_first));
+        cursor += sizeof(network_first);
+        std::memcpy(&network_last, cursor, sizeof(network_last));
+        cursor += sizeof(network_last);
+        registration.capabilities.model_layers = ntohl(network_layers);
+        registration.capabilities.first_layer = ntohl(network_first);
+        registration.capabilities.last_layer = ntohl(network_last);
+        const std::uint8_t partition_flags = *cursor++;
+        if ((partition_flags & ~0x01U) != 0)
+        {
+            throw ProtocolError("worker partition metadata contains unknown flags");
+        }
+        registration.capabilities.partitioning = (partition_flags & 0x01U) != 0;
+        if (registration.capabilities.partitioning)
+        {
+            if (registration.capabilities.model_layers == 0 ||
+                registration.capabilities.last_layer < registration.capabilities.first_layer ||
+                registration.capabilities.last_layer >= registration.capabilities.model_layers)
+            {
+                throw ProtocolError("worker layer range is outside the model");
+            }
+        }
+        else if (registration.capabilities.model_layers != 0 ||
+                 registration.capabilities.first_layer != 0 ||
+                 registration.capabilities.last_layer != 0)
+        {
+            throw ProtocolError("non-partitioning worker advertised a layer range");
+        }
     }
     return registration;
 }
