@@ -28,6 +28,8 @@ SHARD_MODEL_DIR=/srv/models docker compose -f docker/docker-compose.yml up --bui
   (`LLAMA_CPP_REF` defaults to `b9190`). Rebuild when the pin changes.
 - `--slots N` creates N llama.cpp contexts sharing one loaded model, so memory
   grows with the slot count. Keep `--slots 1` on memory-constrained hosts.
+- For a V4 pipeline stage, add `--model-layers 24 --layers FIRST-LAST` to the
+  worker command and give each container a different, contiguous range.
 - Certificates mount read-only at `/certs`; keys must not be baked into an
   image.
 - The coordinator port is published for local console access. Worker callback

@@ -67,7 +67,14 @@ stage set whose ranges do not cover the model contiguously.
     job and confirm it reports `cancelled`.
 20. Run the compose topology from `docker/README.md` and repeat steps 4, 5, and
     14 against the containerized workers.
+21. Start three workers with `--model-layers 24` and layer ranges `0-7`, `8-15`,
+    and `16-23`. Run `workers` and confirm each shows its `layers` range.
+22. Run `plan 24 MODEL` and confirm the coordinator prints the three stages in
+    layer order. Add a worker with a non-contiguous range and confirm `plan`
+    rejects the set instead of silently dropping a layer.
+23. Run `partition 24 16 PROMPT` and confirm the response passes through all
+    three stages in order and the console prints each stage's output.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring
-V3 complete.
+V4 complete.
