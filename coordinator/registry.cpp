@@ -122,6 +122,55 @@ std::optional<WorkerRecord> WorkerRegistry::acquire_worker_matching(const Worker
     return selected;
 }
 
+PartitionPlan WorkerRegistry::partition_plan(std::uint32_t total_layers,
+                                             std::string_view model) const
+{
+    if (total_layers == 0)
+    {
+        throw std::invalid_argument("partition layer count must be positive");
+    }
+    std::vector<WorkerRecord> candidates;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto &worker : workers_)
+        {
+            if (!worker.capabilities.partitioning)
+            {
+                continue;
+            }
+            if (worker.capabilities.model_layers != total_layers)
+            {
+                continue;
+            }
+            if (!model.empty() && worker.capabilities.model != model)
+            {
+                continue;
+            }
+            candidates.push_back(worker);
+        }
+    }
+    std::sort(candidates.begin(),
+              candidates.end(),
+              [](const WorkerRecord &left, const WorkerRecord &right)
+              {
+                  if (left.capabilities.first_layer != right.capabilities.first_layer)
+                  {
+                      return left.capabilities.first_layer < right.capabilities.first_layer;
+                  }
+                  return left.identity < right.identity;
+              });
+    PartitionPlan plan;
+    plan.total_layers = total_layers;
+    plan.assignments.reserve(candidates.size());
+    for (const auto &worker : candidates)
+    {
+        plan.assignments.push_back(
+            {worker.identity, {worker.capabilities.first_layer, worker.capabilities.last_layer}});
+    }
+    validate_partition_plan(plan);
+    return plan;
+}
+
 std::size_t WorkerRegistry::active_job_count() const
 {
     std::lock_guard lock(mutex_);

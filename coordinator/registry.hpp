@@ -1,9 +1,11 @@
 #pragma once
 
 #include "common/network.hpp"
+#include "common/partition.hpp"
 #include "common/protocol.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -74,6 +76,11 @@ public:
     // As above, but also applies model/context/token constraints and chooses
     // the least-loaded matching worker.
     [[nodiscard]] std::optional<WorkerRecord> acquire_worker_matching(const WorkerQuery &query);
+    // Builds a pipeline plan from ready workers that advertise partitioning
+    // for the given model and total layer count. Throws when the advertised
+    // ranges do not form one contiguous, complete model.
+    [[nodiscard]] PartitionPlan partition_plan(std::uint32_t total_layers,
+                                               std::string_view model = {}) const;
     // Number of jobs currently holding a slot on any worker.
     [[nodiscard]] std::size_t active_job_count() const;
     void release_worker(std::string_view identity, std::string_view fingerprint);

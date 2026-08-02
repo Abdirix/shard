@@ -1,6 +1,7 @@
 #include "coordinator/registry.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <string_view>
@@ -148,6 +149,58 @@ void test_capacity_and_matching()
     CHECK(registry.active_job_count() == 0);
 }
 
+shard::WorkerCapabilities partition_stage(const std::string &model,
+                                          std::uint32_t total,
+                                          std::uint32_t first,
+                                          std::uint32_t last)
+{
+    shard::WorkerCapabilities capabilities;
+    capabilities.protocol_version = shard::kProtocolVersion;
+    capabilities.slots = 1;
+    capabilities.context_size = 4096;
+    capabilities.max_tokens = 128;
+    capabilities.streaming = true;
+    capabilities.model = model;
+    capabilities.partitioning = true;
+    capabilities.model_layers = total;
+    capabilities.first_layer = first;
+    capabilities.last_layer = last;
+    return capabilities;
+}
+
+void test_partition_plan()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker(
+        {"stage-a", "a", {"10.0.0.2", 9001}, partition_stage("model.gguf", 24, 0, 7)});
+    (void)registry.register_worker(
+        {"stage-c", "c", {"10.0.0.4", 9003}, partition_stage("model.gguf", 24, 16, 23)});
+    (void)registry.register_worker(
+        {"stage-b", "b", {"10.0.0.3", 9002}, partition_stage("model.gguf", 24, 8, 15)});
+    // A stage for another model is ignored.
+    (void)registry.register_worker(
+        {"other", "d", {"10.0.0.5", 9004}, partition_stage("other.gguf", 24, 0, 23)});
+
+    const shard::PartitionPlan plan = registry.partition_plan(24, "model.gguf");
+    CHECK(plan.assignments.size() == 3);
+    CHECK(plan.assignments[0].worker == "stage-a");
+    CHECK(plan.assignments[1].worker == "stage-b");
+    CHECK(plan.assignments[2].worker == "stage-c");
+    CHECK(shard::format_partition_plan(plan) ==
+          "24 layers: stage-a=0-7 stage-b=8-15 stage-c=16-23");
+
+    expect_error([&] { (void)registry.partition_plan(16, "model.gguf"); }, "no assignments");
+    expect_error([&] { (void)registry.partition_plan(24, "missing.gguf"); }, "no assignments");
+
+    // A gap is rejected instead of silently dropping layers.
+    shard::WorkerRegistry gapped;
+    (void)gapped.register_worker(
+        {"stage-a", "a", {"10.0.0.2", 9001}, partition_stage("model.gguf", 24, 0, 7)});
+    (void)gapped.register_worker(
+        {"stage-b", "b", {"10.0.0.3", 9002}, partition_stage("model.gguf", 24, 9, 23)});
+    expect_error([&] { (void)gapped.partition_plan(24, "model.gguf"); }, "not contiguous");
+}
+
 } // namespace
 
 int main()
@@ -155,6 +208,7 @@ int main()
     test_registration_lifecycle();
     test_last_seen_and_lease_pruning();
     test_capacity_and_matching();
+    test_partition_plan();
     if (failures != 0)
     {
         std::cerr << failures << " registry test(s) failed\n";
