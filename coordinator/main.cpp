@@ -267,6 +267,9 @@ void print_help()
 {
     std::cout << "Commands:\n"
                  "  workers                 List registered workers\n"
+                 "  plan LAYERS [MODEL]     Show the partition plan for a model\n"
+                 "  partition LAYERS MAX_TOKENS PROMPT\n"
+                 "                          Run a prompt through pipeline stages\n"
                  "  infer MAX_TOKENS PROMPT Start an inference job\n"
                  "  stream MAX_TOKENS PROMPT Start a streaming inference job\n"
                  "  cancel JOB_ID           Cancel a queued or running job\n"
@@ -293,10 +296,71 @@ void list_workers(const shard::WorkerRegistry &registry)
         {
             std::cout << "  model " << worker.capabilities.model;
         }
+        if (worker.capabilities.partitioning)
+        {
+            std::cout << "  layers " << worker.capabilities.first_layer << '-'
+                      << worker.capabilities.last_layer << '/'
+                      << worker.capabilities.model_layers << "  partition";
+        }
         std::cout << "  context " << worker.capabilities.context_size << "  slots "
                   << worker.capabilities.slots << "  "
                   << (worker.capabilities.streaming ? "streaming" : "batch-only") << '\n';
     }
+}
+
+void show_partition_plan(std::string_view arguments, const shard::WorkerRegistry &registry)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string layer_text;
+    input >> layer_text;
+    std::string model;
+    std::getline(input >> std::ws, model);
+    if (layer_text.empty())
+    {
+        throw std::invalid_argument("usage: plan LAYERS [MODEL]");
+    }
+    const unsigned long parsed = parse_number(layer_text, "layers");
+    if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layers must be a positive 32-bit value");
+    }
+    const shard::PartitionPlan plan =
+        registry.partition_plan(static_cast<std::uint32_t>(parsed), model);
+    std::cout << shard::format_partition_plan(plan) << '\n';
+}
+
+void run_partition(std::string_view arguments, shard::PipelineScheduler &pipeline,
+                   const shard::WorkerRegistry &registry)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string layer_text;
+    std::string token_text;
+    input >> layer_text >> token_text;
+    std::string prompt;
+    std::getline(input >> std::ws, prompt);
+    if (layer_text.empty() || token_text.empty() || prompt.empty())
+    {
+        throw std::invalid_argument("usage: partition LAYERS MAX_TOKENS PROMPT");
+    }
+    const unsigned long layers = parse_number(layer_text, "layers");
+    const unsigned long tokens = parse_number(token_text, "max tokens");
+    if (layers == 0 || layers > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layers must be a positive 32-bit value");
+    }
+    if (tokens == 0 || tokens > shard::kMaxGenerationTokens)
+    {
+        throw std::invalid_argument("max tokens must be between 1 and 256");
+    }
+    const shard::PartitionPlan plan =
+        registry.partition_plan(static_cast<std::uint32_t>(layers));
+    const shard::PipelineResult result =
+        pipeline.run(plan, prompt, static_cast<std::uint32_t>(tokens));
+    for (const auto &stage : result.stages)
+    {
+        std::cout << stage.worker << ": " << stage.output << '\n';
+    }
+    std::cout << "Pipeline response:\n" << result.text << '\n';
 }
 
 void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler, bool streaming)
@@ -367,7 +431,9 @@ void list_jobs(const shard::InferenceScheduler &scheduler)
     }
 }
 
-void run_console(shard::WorkerRegistry &registry, shard::InferenceScheduler &scheduler)
+void run_console(shard::WorkerRegistry &registry,
+                 shard::InferenceScheduler &scheduler,
+                 shard::PipelineScheduler &pipeline)
 {
     print_help();
     std::string line;
@@ -395,6 +461,14 @@ void run_console(shard::WorkerRegistry &registry, shard::InferenceScheduler &sch
             else if (command == "jobs")
             {
                 list_jobs(scheduler);
+            }
+            else if (command == "plan")
+            {
+                show_partition_plan(arguments, registry);
+            }
+            else if (command == "partition")
+            {
+                run_partition(arguments, pipeline, registry);
             }
             else if (command == "infer")
             {
@@ -479,6 +553,16 @@ int main(int argc, char **argv)
             static_cast<std::size_t>(options.retries),
             options.job_history,
             options.queue_limit);
+        shard::PipelineScheduler pipeline(
+            registry,
+            [&](const shard::WorkerRecord &worker,
+                std::string_view input,
+                std::uint32_t max_tokens) -> std::string
+            {
+                shard::TlsStream stream = connect_worker(
+                    worker, callback_tls, options.connect_timeout_seconds, options.timeout_seconds);
+                return shard::infer_remote(stream, input, max_tokens);
+            });
         std::atomic_bool stop = false;
         std::thread registration_thread(registration_loop,
                                         listener.get(),
@@ -516,7 +600,7 @@ int main(int argc, char **argv)
         }
         try
         {
-            run_console(registry, scheduler);
+            run_console(registry, scheduler, pipeline);
         }
         catch (...)
         {

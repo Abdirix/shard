@@ -31,6 +31,47 @@ std::string_view job_status_name(JobStatus status)
     return "unknown";
 }
 
+PipelineScheduler::PipelineScheduler(WorkerRegistry &registry, StageCallback callback)
+    : registry_(registry), callback_(std::move(callback))
+{
+    if (!callback_)
+    {
+        throw std::invalid_argument("pipeline scheduler requires a stage callback");
+    }
+}
+
+PipelineResult PipelineScheduler::run(const PartitionPlan &plan,
+                                      std::string_view prompt,
+                                      std::uint32_t max_tokens) const
+{
+    validate_partition_plan(plan);
+    const auto workers = registry_.workers();
+    PipelineResult result;
+    std::string input(prompt);
+    for (const auto &assignment : plan.assignments)
+    {
+        const auto worker =
+            std::find_if(workers.begin(),
+                         workers.end(),
+                         [&](const WorkerRecord &candidate)
+                         { return candidate.identity == assignment.worker; });
+        if (worker == workers.end())
+        {
+            throw std::runtime_error("pipeline stage worker is not registered: " +
+                                     assignment.worker);
+        }
+        if (!worker->has_free_slot())
+        {
+            throw std::runtime_error("pipeline stage worker is busy: " + assignment.worker);
+        }
+        std::string output = callback_(*worker, input, max_tokens);
+        result.stages.push_back({assignment.worker, output});
+        input = std::move(output);
+    }
+    result.text = std::move(input);
+    return result;
+}
+
 InferenceScheduler::InferenceScheduler(WorkerRegistry &registry,
                                        Callback callback,
                                        std::size_t retries,

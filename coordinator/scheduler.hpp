@@ -38,6 +38,37 @@ struct JobSnapshot
 
 [[nodiscard]] std::string_view job_status_name(JobStatus status);
 
+// One stage of a pipeline job. Until tensor handoff is available, the output
+// text of a stage is passed to the next stage as its prompt.
+struct PipelineStageResult
+{
+    std::string worker;
+    std::string output;
+};
+
+struct PipelineResult
+{
+    std::string text;
+    std::vector<PipelineStageResult> stages;
+};
+
+// Runs a prompt through the workers in a partition plan in layer order.
+class PipelineScheduler
+{
+public:
+    using StageCallback = std::function<std::string(
+        const WorkerRecord &, std::string_view, std::uint32_t)>;
+
+    PipelineScheduler(WorkerRegistry &registry, StageCallback callback);
+
+    [[nodiscard]] PipelineResult
+    run(const PartitionPlan &plan, std::string_view prompt, std::uint32_t max_tokens) const;
+
+private:
+    WorkerRegistry &registry_;
+    StageCallback callback_;
+};
+
 class InferenceScheduler
 {
 public:

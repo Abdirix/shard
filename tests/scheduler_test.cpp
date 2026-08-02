@@ -449,6 +449,56 @@ void test_worker_slots_allow_parallel_jobs()
     }
 }
 
+shard::WorkerCapabilities pipeline_capabilities(std::uint32_t first, std::uint32_t last)
+{
+    shard::WorkerCapabilities capabilities;
+    capabilities.protocol_version = shard::kProtocolVersion;
+    capabilities.slots = 1;
+    capabilities.context_size = 4096;
+    capabilities.max_tokens = 64;
+    capabilities.streaming = true;
+    capabilities.model = "pipe.gguf";
+    capabilities.partitioning = true;
+    capabilities.model_layers = 24;
+    capabilities.first_layer = first;
+    capabilities.last_layer = last;
+    return capabilities;
+}
+
+void test_pipeline_stages_run_in_layer_order()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker(
+        {"stage-c", "c", {"127.0.0.1", 9003}, pipeline_capabilities(16, 23)});
+    (void)registry.register_worker(
+        {"stage-a", "a", {"127.0.0.1", 9001}, pipeline_capabilities(0, 7)});
+    (void)registry.register_worker(
+        {"stage-b", "b", {"127.0.0.1", 9002}, pipeline_capabilities(8, 15)});
+
+    const shard::PartitionPlan plan = registry.partition_plan(24, "pipe.gguf");
+    std::vector<std::string> visited;
+    shard::PipelineScheduler pipeline(
+        registry,
+        [&](const shard::WorkerRecord &worker, std::string_view input, std::uint32_t max_tokens)
+        {
+            CHECK(max_tokens == 12);
+            visited.push_back(worker.identity);
+            return std::string(input) + "->" + worker.identity;
+        });
+
+    const shard::PipelineResult result = pipeline.run(plan, "start", 12);
+    CHECK(visited.size() == 3);
+    CHECK(visited[0] == "stage-a");
+    CHECK(visited[1] == "stage-b");
+    CHECK(visited[2] == "stage-c");
+    CHECK(result.stages.size() == 3);
+    CHECK(result.text == "start->stage-a->stage-b->stage-c");
+
+    shard::PartitionPlan invalid = plan;
+    invalid.assignments.pop_back();
+    expect_error([&] { (void)pipeline.run(invalid, "x", 1); }, "cover");
+}
+
 } // namespace
 
 int main()
@@ -462,6 +512,7 @@ int main()
     test_streaming_hooks_and_cancel();
     test_queue_limit_and_queued_cancel();
     test_worker_slots_allow_parallel_jobs();
+    test_pipeline_stages_run_in_layer_order();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";
