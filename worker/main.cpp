@@ -1,4 +1,5 @@
 #include "common/network.hpp"
+#include "common/partition.hpp"
 #include "common/protocol.hpp"
 #include "common/tls.hpp"
 #include "worker/inference.hpp"
@@ -46,6 +47,11 @@ struct Options
     int timeout_seconds = 300;
     int heartbeat_seconds = 30;
     bool once = false;
+    // Optional pipeline-stage metadata. When model_layers is set the worker
+    // advertises the inclusive layer range it owns.
+    std::uint32_t model_layers = 0;
+    shard::LayerRange layers;
+    bool has_explicit_layers = false;
 };
 
 bool sleep_stoppable(std::chrono::seconds duration)
@@ -76,13 +82,30 @@ unsigned long parse_number(std::string_view text, std::string_view name)
     return value;
 }
 
+shard::LayerRange parse_layer_range(std::string_view text)
+{
+    const std::size_t dash = text.find('-');
+    if (dash == std::string_view::npos || dash == 0 || dash + 1 == text.size())
+    {
+        throw std::invalid_argument("layers must be written FIRST-LAST");
+    }
+    const auto first = parse_number(text.substr(0, dash), "first layer");
+    const auto last = parse_number(text.substr(dash + 1), "last layer");
+    if (last < first || last > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layer range must be ordered and fit in 32 bits");
+    }
+    return {static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(last)};
+}
+
 [[noreturn]] void usage(const char *program, int status)
 {
     std::ostream &out = status == 0 ? std::cout : std::cerr;
     out << "Usage: " << program
         << " --model FILE.gguf --coordinator HOST:PORT [--listen HOST:PORT]"
            " [--context TOKENS] [--slots N] [--threads N] [--heartbeat SECONDS]"
-           " [--timeout SECONDS] [--once] --cert FILE --key FILE --ca FILE\n";
+           " [--timeout SECONDS] [--model-layers N] [--layers FIRST-LAST] [--once]"
+           " --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
 
@@ -135,6 +158,20 @@ Options parse_options(int argc, char **argv)
                 throw std::invalid_argument("slots must be between 1 and 64");
             }
             options.slots = static_cast<std::uint32_t>(parsed);
+        }
+        else if (argument == "--model-layers")
+        {
+            const auto parsed = parse_number(value, "model layers");
+            if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
+            {
+                throw std::invalid_argument("model layers must be a positive 32-bit value");
+            }
+            options.model_layers = static_cast<std::uint32_t>(parsed);
+        }
+        else if (argument == "--layers")
+        {
+            options.layers = parse_layer_range(value);
+            options.has_explicit_layers = true;
         }
         else if (argument == "--threads")
         {
@@ -192,6 +229,21 @@ Options parse_options(int argc, char **argv)
         options.tls.certificate_authority.empty())
     {
         throw std::invalid_argument("--cert, --key, and --ca are required");
+    }
+    if (options.has_explicit_layers && options.model_layers == 0)
+    {
+        throw std::invalid_argument("--layers requires --model-layers");
+    }
+    if (options.model_layers > 0)
+    {
+        if (!options.has_explicit_layers)
+        {
+            options.layers = {0, options.model_layers - 1};
+        }
+        if (options.layers.last >= options.model_layers)
+        {
+            throw std::invalid_argument("layer range must stay inside --model-layers");
+        }
     }
     return options;
 }
@@ -326,6 +378,13 @@ shard::Message registration_message(const Options &options,
     capabilities.max_tokens = static_cast<std::uint16_t>(shard::kMaxGenerationTokens);
     capabilities.streaming = true;
     capabilities.model = model_display_name(options.model_path);
+    if (options.model_layers > 0)
+    {
+        capabilities.partitioning = true;
+        capabilities.model_layers = options.model_layers;
+        capabilities.first_layer = options.layers.first;
+        capabilities.last_layer = options.layers.last;
+    }
     return shard::make_worker_registration(callback_port, capabilities);
 }
 

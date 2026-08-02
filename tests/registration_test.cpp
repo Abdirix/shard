@@ -119,6 +119,10 @@ void test_capability_registration()
     capabilities.max_tokens = 256;
     capabilities.streaming = true;
     capabilities.model = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+    capabilities.partitioning = true;
+    capabilities.model_layers = 24;
+    capabilities.first_layer = 8;
+    capabilities.last_layer = 15;
 
     shard::UniqueFd socket = shard::connect_tcp(endpoint, 2);
     shard::TlsStream stream = worker_tls.connect(socket.get(), "shard-coordinator");
@@ -137,6 +141,10 @@ void test_capability_registration()
     CHECK(registered->capabilities.context_size == 8192);
     CHECK(registered->capabilities.streaming);
     CHECK(registered->capabilities.model == capabilities.model);
+    CHECK(registered->capabilities.partitioning);
+    CHECK(registered->capabilities.model_layers == 24);
+    CHECK(registered->capabilities.first_layer == 8);
+    CHECK(registered->capabilities.last_layer == 15);
 }
 
 } // namespace

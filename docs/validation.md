@@ -14,6 +14,18 @@ not need to match.
 4. Allow TCP port 9000 on `build-server` and TCP port 9002 on `test-server`
    from the private LAN.
 
+## Pipeline stage workers (V4)
+
+A worker that should serve one stage of a partitioned model advertises the
+layer range it owns:
+
+```bash
+shard-worker ... --model-layers 24 --layers 8-15
+```
+
+Omit both flags for the classic single-worker mode. The coordinator rejects a
+stage set whose ranges do not cover the model contiguously.
+
 ## Test
 
 1. Start the coordinator on `build-server` using port 9000.
