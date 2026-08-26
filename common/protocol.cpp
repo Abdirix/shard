@@ -38,6 +38,8 @@ bool is_known_type(std::uint8_t value)
            value == static_cast<std::uint8_t>(MessageType::InferStream) ||
            value == static_cast<std::uint8_t>(MessageType::InferChunk) ||
            value == static_cast<std::uint8_t>(MessageType::CancelRequest) ||
+           value == static_cast<std::uint8_t>(MessageType::CacheCheckpoint) ||
+           value == static_cast<std::uint8_t>(MessageType::ResumeRequest) ||
            value == static_cast<std::uint8_t>(MessageType::Error);
 }
 
@@ -604,6 +606,91 @@ std::uint32_t parse_cancel_request(const Message &message)
         throw ProtocolError("cancel request id must be non-zero");
     }
     return request_id;
+}
+
+namespace
+{
+
+Message make_checkpoint_message(MessageType type, const CacheCheckpoint &checkpoint)
+{
+    if (checkpoint.key == 0)
+    {
+        throw ProtocolError("checkpoint key must be non-zero");
+    }
+    if (checkpoint.revision == 0)
+    {
+        throw ProtocolError("checkpoint revision must be non-zero");
+    }
+    const std::uint32_t network_key_high = htonl(static_cast<std::uint32_t>(checkpoint.key >> 32));
+    const std::uint32_t network_key_low = htonl(static_cast<std::uint32_t>(checkpoint.key));
+    const std::uint32_t network_stage = htonl(checkpoint.stage);
+    const std::uint32_t network_tokens = htonl(checkpoint.tokens);
+    const std::uint32_t network_revision_high =
+        htonl(static_cast<std::uint32_t>(checkpoint.revision >> 32));
+    const std::uint32_t network_revision_low =
+        htonl(static_cast<std::uint32_t>(checkpoint.revision));
+    Message message{type, {}};
+    message.payload.resize(6 * sizeof(std::uint32_t));
+    std::uint8_t *cursor = message.payload.data();
+    const auto put = [&cursor](std::uint32_t value)
+    {
+        std::memcpy(cursor, &value, sizeof(value));
+        cursor += sizeof(value);
+    };
+    put(network_key_high);
+    put(network_key_low);
+    put(network_stage);
+    put(network_tokens);
+    put(network_revision_high);
+    put(network_revision_low);
+    return message;
+}
+
+CacheCheckpoint parse_checkpoint_message(MessageType expected, const Message &message)
+{
+    if (message.type != expected || message.payload.size() != 6 * sizeof(std::uint32_t))
+    {
+        throw ProtocolError("checkpoint message has the wrong type or size");
+    }
+    std::uint32_t values[6] = {};
+    std::memcpy(values, message.payload.data(), sizeof(values));
+    CacheCheckpoint checkpoint;
+    checkpoint.key = (static_cast<std::uint64_t>(ntohl(values[0])) << 32) | ntohl(values[1]);
+    checkpoint.stage = ntohl(values[2]);
+    checkpoint.tokens = ntohl(values[3]);
+    checkpoint.revision =
+        (static_cast<std::uint64_t>(ntohl(values[4])) << 32) | ntohl(values[5]);
+    if (checkpoint.key == 0)
+    {
+        throw ProtocolError("checkpoint key must be non-zero");
+    }
+    if (checkpoint.revision == 0)
+    {
+        throw ProtocolError("checkpoint revision must be non-zero");
+    }
+    return checkpoint;
+}
+
+} // namespace
+
+Message make_cache_checkpoint(const CacheCheckpoint &checkpoint)
+{
+    return make_checkpoint_message(MessageType::CacheCheckpoint, checkpoint);
+}
+
+CacheCheckpoint parse_cache_checkpoint(const Message &message)
+{
+    return parse_checkpoint_message(MessageType::CacheCheckpoint, message);
+}
+
+Message make_resume_request(const CacheCheckpoint &checkpoint)
+{
+    return make_checkpoint_message(MessageType::ResumeRequest, checkpoint);
+}
+
+CacheCheckpoint parse_resume_request(const Message &message)
+{
+    return parse_checkpoint_message(MessageType::ResumeRequest, message);
 }
 
 void set_socket_timeouts(int fd, int timeout_seconds)

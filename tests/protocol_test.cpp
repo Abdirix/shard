@@ -305,11 +305,38 @@ void test_capabilities_and_stream_messages()
     expect_error([&] { (void)shard::parse_infer_chunk(bad_chunk); }, "sequence");
 }
 
+void test_checkpoint_messages()
+{
+    const shard::CacheCheckpoint checkpoint{0x1122334455667788ULL, 2, 17, 9};
+    const shard::CacheCheckpoint encoded =
+        shard::parse_cache_checkpoint(shard::make_cache_checkpoint(checkpoint));
+    CHECK(encoded.key == checkpoint.key);
+    CHECK(encoded.stage == checkpoint.stage);
+    CHECK(encoded.tokens == checkpoint.tokens);
+    CHECK(encoded.revision == checkpoint.revision);
+
+    const shard::CacheCheckpoint resumed =
+        shard::parse_resume_request(shard::make_resume_request(checkpoint));
+    CHECK(resumed.key == checkpoint.key);
+    CHECK(resumed.stage == checkpoint.stage);
+    CHECK(resumed.revision == checkpoint.revision);
+
+    expect_error([&] { (void)shard::make_cache_checkpoint({0, 0, 0, 1}); }, "key");
+    expect_error([&] { (void)shard::make_resume_request({1, 0, 0, 0}); }, "revision");
+    shard::Message wrong_type = shard::make_cache_checkpoint(checkpoint);
+    wrong_type.type = shard::MessageType::ResumeRequest;
+    expect_error([&] { (void)shard::parse_cache_checkpoint(wrong_type); }, "wrong type");
+    shard::Message truncated = shard::make_cache_checkpoint(checkpoint);
+    truncated.payload.pop_back();
+    expect_error([&] { (void)shard::parse_cache_checkpoint(truncated); }, "size");
+}
+
 } // namespace
 
 int main()
 {
     test_request_round_trip();
+    test_checkpoint_messages();
     test_fragmented_read();
     test_large_message_write_loop();
     test_validation();

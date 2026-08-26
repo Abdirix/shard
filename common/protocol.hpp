@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/partition.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -25,6 +27,8 @@ enum class MessageType : std::uint8_t
     InferStream = 0x05,
     InferChunk = 0x06,
     CancelRequest = 0x07,
+    CacheCheckpoint = 0x08,
+    ResumeRequest = 0x09,
     Error = 0xFF,
 };
 
@@ -132,6 +136,13 @@ make_infer_stream(std::string_view prompt, std::uint32_t max_tokens, std::uint32
 [[nodiscard]] StreamChunk parse_infer_chunk(const Message &message);
 [[nodiscard]] Message make_cancel_request(std::uint32_t request_id);
 [[nodiscard]] std::uint32_t parse_cancel_request(const Message &message);
+
+// KV checkpoint metadata. CacheCheckpoint reports a stage's progress; the
+// ResumeRequest asks a replacement stage whether it can continue that key.
+[[nodiscard]] Message make_cache_checkpoint(const CacheCheckpoint &checkpoint);
+[[nodiscard]] CacheCheckpoint parse_cache_checkpoint(const Message &message);
+[[nodiscard]] Message make_resume_request(const CacheCheckpoint &checkpoint);
+[[nodiscard]] CacheCheckpoint parse_resume_request(const Message &message);
 
 void set_socket_timeouts(int fd, int timeout_seconds);
 void write_all(ByteStream &stream, const void *data, std::size_t size);
