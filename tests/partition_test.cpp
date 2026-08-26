@@ -95,6 +95,47 @@ void test_invalid_plans_are_rejected()
     expect_error([&] { shard::validate_partition_plan(overrun); }, "exceeds the model");
 }
 
+void test_repartition_without_failed_worker()
+{
+    const auto plan = shard::make_partition_plan(24, {"a", "b", "c"});
+    const auto rebuilt = shard::repartition_without(plan, "b");
+    CHECK(rebuilt.assignments.size() == 2);
+    CHECK(rebuilt.assignments[0].worker == "a");
+    CHECK(rebuilt.assignments[0].layers.first == 0);
+    CHECK(rebuilt.assignments[0].layers.last == 11);
+    CHECK(rebuilt.assignments[1].worker == "c");
+    CHECK(rebuilt.assignments[1].layers.first == 12);
+    CHECK(rebuilt.assignments[1].layers.last == 23);
+    shard::validate_partition_plan(rebuilt);
+
+    expect_error([&] { (void)shard::repartition_without(plan, "missing"); }, "not part");
+}
+
+void test_checkpoint_key_and_store()
+{
+    const std::uint64_t first = shard::checkpoint_key("model.gguf", "hello");
+    CHECK(first == shard::checkpoint_key("model.gguf", "hello"));
+    CHECK(first != shard::checkpoint_key("model.gguf", "hello!"));
+    CHECK(first != shard::checkpoint_key("other.gguf", "hello"));
+
+    shard::CheckpointStore store(2);
+    const shard::CacheCheckpoint checkpoint{first, 2, 17, 3};
+    CHECK(!store.prompt_for(checkpoint).has_value());
+    store.save(checkpoint, "hello");
+    CHECK(store.size() == 1);
+    CHECK(store.prompt_for(checkpoint) == "hello");
+    // A different revision invalidates the checkpoint.
+    CHECK(!store.prompt_for({first, 2, 17, 4}).has_value());
+    CHECK(!store.prompt_for({first, 1, 17, 3}).has_value());
+
+    store.save({2, 0, 1, 1}, "second");
+    store.save({3, 0, 1, 1}, "third");
+    CHECK(store.size() == 2);
+    CHECK(!store.prompt_for(checkpoint).has_value());
+    store.clear();
+    CHECK(store.size() == 0);
+}
+
 } // namespace
 
 int main()
@@ -103,6 +144,8 @@ int main()
     test_uneven_split_favours_earlier_workers();
     test_single_worker_owns_the_whole_model();
     test_invalid_plans_are_rejected();
+    test_repartition_without_failed_worker();
+    test_checkpoint_key_and_store();
     if (failures != 0)
     {
         std::cerr << failures << " partition test(s) failed\n";

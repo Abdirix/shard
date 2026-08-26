@@ -1,5 +1,6 @@
 #include "common/partition.hpp"
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -128,6 +129,100 @@ std::string format_partition_plan(const PartitionPlan &plan)
         text += std::to_string(assignment.layers.last);
     }
     return text;
+}
+
+PartitionPlan repartition_without(const PartitionPlan &current, std::string_view failed_worker)
+{
+    std::vector<std::string> remaining;
+    remaining.reserve(current.assignments.size());
+    for (const auto &assignment : current.assignments)
+    {
+        if (assignment.worker != failed_worker)
+        {
+            remaining.push_back(assignment.worker);
+        }
+    }
+    if (remaining.size() == current.assignments.size())
+    {
+        throw std::invalid_argument("failed worker is not part of the partition plan");
+    }
+    if (remaining.empty())
+    {
+        throw std::invalid_argument("cannot repartition without any workers");
+    }
+    return make_partition_plan(current.total_layers, remaining);
+}
+
+std::uint64_t checkpoint_key(std::string_view model, std::string_view prompt)
+{
+    // FNV-1a keeps the key stable across runs and hosts.
+    std::uint64_t hash = 1469598103934665603ULL;
+    const auto mix = [&hash](std::string_view text)
+    {
+        for (const unsigned char byte : text)
+        {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+    };
+    mix(model);
+    mix(std::string_view{"\x1f"});
+    mix(prompt);
+    return hash;
+}
+
+CheckpointStore::CheckpointStore(std::size_t limit) : limit_(limit)
+{
+    if (limit_ == 0)
+    {
+        throw std::invalid_argument("checkpoint store limit must be positive");
+    }
+}
+
+void CheckpointStore::save(const CacheCheckpoint &checkpoint, std::string prompt)
+{
+    std::lock_guard lock(mutex_);
+    if (entries_.size() >= limit_ && entries_.find(checkpoint.key) == entries_.end())
+    {
+        const auto oldest = std::min_element(
+            entries_.begin(),
+            entries_.end(),
+            [](const auto &left, const auto &right)
+            { return left.second.sequence < right.second.sequence; });
+        if (oldest != entries_.end())
+        {
+            entries_.erase(oldest);
+        }
+    }
+    entries_[checkpoint.key] = {checkpoint, std::move(prompt), next_sequence_++};
+}
+
+std::optional<std::string> CheckpointStore::prompt_for(const CacheCheckpoint &checkpoint) const
+{
+    std::lock_guard lock(mutex_);
+    const auto entry = entries_.find(checkpoint.key);
+    if (entry == entries_.end())
+    {
+        return std::nullopt;
+    }
+    if (entry->second.checkpoint.stage != checkpoint.stage ||
+        entry->second.checkpoint.revision != checkpoint.revision)
+    {
+        return std::nullopt;
+    }
+    return entry->second.prompt;
+}
+
+std::size_t CheckpointStore::size() const
+{
+    std::lock_guard lock(mutex_);
+    return entries_.size();
+}
+
+void CheckpointStore::clear()
+{
+    std::lock_guard lock(mutex_);
+    entries_.clear();
 }
 
 } // namespace shard

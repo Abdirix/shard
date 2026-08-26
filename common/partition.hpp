@@ -1,8 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace shard
@@ -41,5 +46,52 @@ make_partition_plan(std::uint32_t total_layers, const std::vector<std::string> &
 void validate_partition_plan(const PartitionPlan &plan);
 
 [[nodiscard]] std::string format_partition_plan(const PartitionPlan &plan);
+
+// Rebuilds a plan over the workers that remain after `failed_worker` is
+// removed. Layer ranges are re-split evenly; the revision identifies the new
+// topology for cache validation.
+[[nodiscard]] PartitionPlan repartition_without(const PartitionPlan &current,
+                                                std::string_view failed_worker);
+
+inline constexpr std::uint64_t kInitialPartitionRevision = 1;
+
+// Stable cache key for a prompt within a model, so a replacement stage can
+// decide whether its KV checkpoint still applies.
+[[nodiscard]] std::uint64_t checkpoint_key(std::string_view model, std::string_view prompt);
+
+struct CacheCheckpoint
+{
+    std::uint64_t key = 0;
+    std::uint32_t stage = 0;
+    std::uint32_t tokens = 0;
+    std::uint64_t revision = kInitialPartitionRevision;
+};
+
+// Bounded in-memory store used by workers to keep KV checkpoints across a
+// repartition. The real KV pages arrive with tensor handoff; this records the
+// metadata and the prompt needed to replay a stage.
+class CheckpointStore
+{
+public:
+    explicit CheckpointStore(std::size_t limit = 64);
+
+    void save(const CacheCheckpoint &checkpoint, std::string prompt);
+    [[nodiscard]] std::optional<std::string> prompt_for(const CacheCheckpoint &checkpoint) const;
+    [[nodiscard]] std::size_t size() const;
+    void clear();
+
+private:
+    struct Entry
+    {
+        CacheCheckpoint checkpoint;
+        std::string prompt;
+        std::uint64_t sequence = 0;
+    };
+
+    std::size_t limit_;
+    mutable std::mutex mutex_;
+    std::map<std::uint64_t, Entry> entries_;
+    std::uint64_t next_sequence_ = 1;
+};
 
 } // namespace shard
