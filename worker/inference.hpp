@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/partition.hpp"
+
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -49,6 +51,10 @@ public:
                                        const CancelCheck &cancelled = {});
     [[nodiscard]] std::uint32_t context_size() const noexcept;
     [[nodiscard]] std::uint32_t slot_count() const noexcept;
+    // Metadata for V5 KV checkpoint recovery. Tensor pages are not persisted
+    // yet; the coordinator replays the prompt on the new revision.
+    [[nodiscard]] CheckpointStore &checkpoints() noexcept;
+    [[nodiscard]] const CheckpointStore &checkpoints() const noexcept;
 
 private:
     void release_slot(std::size_t index) noexcept;
@@ -56,6 +62,7 @@ private:
     llama_model *model_ = nullptr;
     std::vector<llama_context *> contexts_;
     std::vector<bool> busy_;
+    CheckpointStore checkpoints_{64};
     std::mutex slots_mutex_;
     std::condition_variable slots_cv_;
     bool backend_initialized_ = false;

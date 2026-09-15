@@ -131,6 +131,16 @@ std::uint32_t InferenceEngine::slot_count() const noexcept
     return static_cast<std::uint32_t>(contexts_.size());
 }
 
+CheckpointStore &InferenceEngine::checkpoints() noexcept
+{
+    return checkpoints_;
+}
+
+const CheckpointStore &InferenceEngine::checkpoints() const noexcept
+{
+    return checkpoints_;
+}
+
 void InferenceEngine::release_slot(std::size_t index) noexcept
 {
     {

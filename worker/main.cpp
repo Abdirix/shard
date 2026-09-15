@@ -350,6 +350,30 @@ void serve_connection(shard::ByteStream &stream, WorkerState &state)
             state.cancels.request(shard::parse_cancel_request(message));
             return;
         }
+        if (message.type == shard::MessageType::CacheCheckpoint)
+        {
+            const shard::CacheCheckpoint checkpoint = shard::parse_cache_checkpoint(message);
+            state.engine.checkpoints().save(checkpoint, {});
+            shard::send_message(
+                stream,
+                shard::make_text_message(shard::MessageType::InferResponse, "checkpoint stored"));
+            return;
+        }
+        if (message.type == shard::MessageType::ResumeRequest)
+        {
+            const shard::CacheCheckpoint checkpoint = shard::parse_resume_request(message);
+            if (!state.engine.checkpoints().prompt_for(checkpoint).has_value())
+            {
+                throw std::runtime_error("no matching KV checkpoint for resume");
+            }
+            shard::send_message(
+                stream,
+                shard::make_text_message(shard::MessageType::InferResponse,
+                                         "resumed stage " + std::to_string(checkpoint.stage) +
+                                             " at " + std::to_string(checkpoint.tokens) +
+                                             " tokens"));
+            return;
+        }
         if (message.type == shard::MessageType::InferStream)
         {
             serve_stream(stream, state, shard::parse_infer_stream(message));
