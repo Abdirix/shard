@@ -499,6 +499,56 @@ void test_pipeline_stages_run_in_layer_order()
     expect_error([&] { (void)pipeline.run(invalid, "x", 1); }, "cover");
 }
 
+void test_pipeline_recovery_repartitions_after_failure()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker(
+        {"stage-a", "a", {"127.0.0.1", 9001}, pipeline_capabilities(0, 7)});
+    (void)registry.register_worker(
+        {"stage-b", "b", {"127.0.0.1", 9002}, pipeline_capabilities(8, 15)});
+    (void)registry.register_worker(
+        {"stage-c", "c", {"127.0.0.1", 9003}, pipeline_capabilities(16, 23)});
+
+    const shard::PartitionPlan plan = registry.partition_plan(24, "pipe.gguf");
+    bool failed_once = false;
+    std::vector<std::string> visited;
+    shard::PipelineScheduler pipeline(
+        registry,
+        [&](const shard::WorkerRecord &worker, std::string_view input, std::uint32_t)
+        {
+            visited.push_back(worker.identity);
+            if (worker.identity == "stage-b" && !failed_once)
+            {
+                failed_once = true;
+                throw std::runtime_error("stage-b lost its KV cache");
+            }
+            return std::string(input) + "->" + worker.identity;
+        });
+
+    const shard::PipelineResult result = pipeline.run_recovering(plan, "start", 8);
+    CHECK(failed_once);
+    CHECK(result.revision == shard::kInitialPartitionRevision + 1);
+    CHECK(result.recovered.size() == 1);
+    CHECK(result.recovered.front() == "stage-b");
+    CHECK(result.stages.size() == 2);
+    CHECK(result.text == "start->stage-a->stage-c");
+    CHECK(visited.size() >= 4);
+
+    // Removing the only remaining worker cannot be recovered.
+    shard::WorkerRegistry single;
+    (void)single.register_worker(
+        {"only", "o", {"127.0.0.1", 9004}, pipeline_capabilities(0, 23)});
+    shard::PipelineScheduler doomed(single,
+                                    [](const shard::WorkerRecord &, std::string_view, std::uint32_t)
+                                    {
+                                        throw std::runtime_error("always fails");
+                                    });
+    expect_error([&] { (void)doomed.run_recovering(single.partition_plan(24, "pipe.gguf"),
+                                                   "x",
+                                                   1); },
+                 "recovery");
+}
+
 } // namespace
 
 int main()
@@ -513,6 +563,7 @@ int main()
     test_queue_limit_and_queued_cancel();
     test_worker_slots_allow_parallel_jobs();
     test_pipeline_stages_run_in_layer_order();
+    test_pipeline_recovery_repartitions_after_failure();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";

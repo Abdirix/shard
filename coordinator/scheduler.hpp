@@ -50,6 +50,8 @@ struct PipelineResult
 {
     std::string text;
     std::vector<PipelineStageResult> stages;
+    std::uint64_t revision = kInitialPartitionRevision;
+    std::vector<std::string> recovered;
 };
 
 // Runs a prompt through the workers in a partition plan in layer order.
@@ -63,6 +65,13 @@ public:
 
     [[nodiscard]] PipelineResult
     run(const PartitionPlan &plan, std::string_view prompt, std::uint32_t max_tokens) const;
+
+    // Runs a pipeline and, when a stage fails, removes that stage, re-splits
+    // the remaining workers, and replays the prompt on the new revision.
+    [[nodiscard]] PipelineResult run_recovering(const PartitionPlan &plan,
+                                                std::string_view prompt,
+                                                std::uint32_t max_tokens,
+                                                std::size_t max_attempts = 3) const;
 
 private:
     WorkerRegistry &registry_;

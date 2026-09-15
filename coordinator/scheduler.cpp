@@ -72,6 +72,77 @@ PipelineResult PipelineScheduler::run(const PartitionPlan &plan,
     return result;
 }
 
+PipelineResult PipelineScheduler::run_recovering(const PartitionPlan &plan,
+                                                  std::string_view prompt,
+                                                  std::uint32_t max_tokens,
+                                                  std::size_t max_attempts) const
+{
+    validate_partition_plan(plan);
+    if (max_attempts == 0)
+    {
+        throw std::invalid_argument("pipeline recovery requires at least one attempt");
+    }
+    PartitionPlan current = plan;
+    PipelineResult result;
+    std::string last_error;
+    for (std::size_t attempt = 0; attempt < max_attempts; ++attempt)
+    {
+        const auto workers = registry_.workers();
+        std::string input(prompt);
+        result.stages.clear();
+        bool restarted = false;
+        for (const auto &assignment : current.assignments)
+        {
+            const auto worker =
+                std::find_if(workers.begin(),
+                             workers.end(),
+                             [&](const WorkerRecord &candidate)
+                             { return candidate.identity == assignment.worker; });
+            try
+            {
+                if (worker == workers.end())
+                {
+                    throw std::runtime_error("pipeline stage worker is not registered: " +
+                                             assignment.worker);
+                }
+                if (!worker->has_free_slot())
+                {
+                    throw std::runtime_error("pipeline stage worker is busy: " +
+                                             assignment.worker);
+                }
+                std::string output = callback_(*worker, input, max_tokens);
+                result.stages.push_back({assignment.worker, output});
+                input = std::move(output);
+            }
+            catch (const std::exception &error)
+            {
+                last_error = error.what();
+                result.recovered.push_back(assignment.worker);
+                try
+                {
+                    current = repartition_without(current, assignment.worker);
+                }
+                catch (const std::exception &repartition_error)
+                {
+                    throw std::runtime_error("pipeline recovery failed after " +
+                                             assignment.worker + ": " +
+                                             repartition_error.what() + "; last error: " +
+                                             last_error);
+                }
+                ++result.revision;
+                restarted = true;
+                break;
+            }
+        }
+        if (!restarted)
+        {
+            result.text = std::move(input);
+            return result;
+        }
+    }
+    throw std::runtime_error("pipeline recovery attempts exhausted; last error: " + last_error);
+}
+
 InferenceScheduler::InferenceScheduler(WorkerRegistry &registry,
                                        Callback callback,
                                        std::size_t retries,

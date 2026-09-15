@@ -355,12 +355,21 @@ void run_partition(std::string_view arguments, shard::PipelineScheduler &pipelin
     const shard::PartitionPlan plan =
         registry.partition_plan(static_cast<std::uint32_t>(layers));
     const shard::PipelineResult result =
-        pipeline.run(plan, prompt, static_cast<std::uint32_t>(tokens));
+        pipeline.run_recovering(plan, prompt, static_cast<std::uint32_t>(tokens));
     for (const auto &stage : result.stages)
     {
         std::cout << stage.worker << ": " << stage.output << '\n';
     }
-    std::cout << "Pipeline response:\n" << result.text << '\n';
+    std::cout << "Pipeline revision " << result.revision;
+    if (!result.recovered.empty())
+    {
+        std::cout << " recovered";
+        for (const auto &worker : result.recovered)
+        {
+            std::cout << ' ' << worker;
+        }
+    }
+    std::cout << "\nPipeline response:\n" << result.text << '\n';
 }
 
 void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler, bool streaming)
