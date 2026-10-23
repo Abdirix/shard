@@ -95,6 +95,34 @@ void test_invalid_plans_are_rejected()
     expect_error([&] { shard::validate_partition_plan(overrun); }, "exceeds the model");
 }
 
+void test_hybrid_plan()
+{
+    const auto plan = shard::make_hybrid_plan(24, {"a", "b", "c", "d"}, 2);
+    CHECK(plan.total_layers == 24);
+    CHECK(plan.stages.size() == 2);
+    CHECK(plan.stages[0].layers.first == 0);
+    CHECK(plan.stages[0].layers.last == 11);
+    CHECK(plan.stages[0].replicas.size() == 2);
+    CHECK(plan.stages[0].replicas[0] == "a");
+    CHECK(plan.stages[0].replicas[1] == "b");
+    CHECK(plan.stages[1].layers.first == 12);
+    CHECK(plan.stages[1].layers.last == 23);
+    CHECK(plan.stages[1].replicas[1] == "d");
+    shard::validate_hybrid_plan(plan);
+    CHECK(shard::format_hybrid_plan(plan) == "24 layers: [a,b]=0-11 [c,d]=12-23");
+
+    expect_error([] { (void)shard::make_hybrid_plan(24, {"a", "b", "c"}, 2); }, "divide");
+    expect_error([] { (void)shard::make_hybrid_plan(24, {"a", "a"}, 1); }, "duplicate");
+    expect_error([] { (void)shard::make_hybrid_plan(1, {"a", "b"}, 1); }, "cannot split");
+
+    auto broken = plan;
+    broken.stages[1].layers.first = 13;
+    expect_error([&] { shard::validate_hybrid_plan(broken); }, "not contiguous");
+    auto duplicate = plan;
+    duplicate.stages[1].replicas[0] = "a";
+    expect_error([&] { shard::validate_hybrid_plan(duplicate); }, "duplicate");
+}
+
 void test_repartition_without_failed_worker()
 {
     const auto plan = shard::make_partition_plan(24, {"a", "b", "c"});
@@ -144,6 +172,7 @@ int main()
     test_uneven_split_favours_earlier_workers();
     test_single_worker_owns_the_whole_model();
     test_invalid_plans_are_rejected();
+    test_hybrid_plan();
     test_repartition_without_failed_worker();
     test_checkpoint_key_and_store();
     if (failures != 0)

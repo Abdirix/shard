@@ -47,6 +47,31 @@ void validate_partition_plan(const PartitionPlan &plan);
 
 [[nodiscard]] std::string format_partition_plan(const PartitionPlan &plan);
 
+// V6 hybrid plan: pipeline stages where each stage has several interchangeable
+// replicas. Replicas share a layer range and can serve separate prompts in
+// parallel.
+struct HybridStage
+{
+    LayerRange layers;
+    std::vector<std::string> replicas;
+};
+
+struct HybridPlan
+{
+    std::uint32_t total_layers = 0;
+    std::vector<HybridStage> stages;
+};
+
+inline constexpr std::size_t kMaxReplicasPerStage = 16;
+
+[[nodiscard]] HybridPlan make_hybrid_plan(std::uint32_t total_layers,
+                                         const std::vector<std::string> &workers,
+                                         std::uint32_t replicas_per_stage);
+
+void validate_hybrid_plan(const HybridPlan &plan);
+
+[[nodiscard]] std::string format_hybrid_plan(const HybridPlan &plan);
+
 // Rebuilds a plan over the workers that remain after `failed_worker` is
 // removed. Layer ranges are re-split evenly; the revision identifies the new
 // topology for cache validation.

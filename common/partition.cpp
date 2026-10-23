@@ -131,6 +131,135 @@ std::string format_partition_plan(const PartitionPlan &plan)
     return text;
 }
 
+HybridPlan make_hybrid_plan(std::uint32_t total_layers,
+                            const std::vector<std::string> &workers,
+                            std::uint32_t replicas_per_stage)
+{
+    if (total_layers == 0)
+    {
+        throw std::invalid_argument("total layer count must be positive");
+    }
+    if (workers.empty())
+    {
+        throw std::invalid_argument("at least one worker is required to build a hybrid plan");
+    }
+    if (replicas_per_stage == 0 || replicas_per_stage > kMaxReplicasPerStage)
+    {
+        throw std::invalid_argument("replicas per stage must be between 1 and " +
+                                    std::to_string(kMaxReplicasPerStage));
+    }
+    if (workers.size() % replicas_per_stage != 0)
+    {
+        throw std::invalid_argument("worker count must divide evenly into replica groups");
+    }
+    const std::size_t stage_count = workers.size() / replicas_per_stage;
+    if (stage_count > total_layers)
+    {
+        throw std::invalid_argument("cannot split " + std::to_string(total_layers) +
+                                    " layers across " + std::to_string(stage_count) + " stages");
+    }
+    std::set<std::string> unique;
+    for (const auto &worker : workers)
+    {
+        if (worker.empty())
+        {
+            throw std::invalid_argument("hybrid worker name must not be empty");
+        }
+        if (!unique.insert(worker).second)
+        {
+            throw std::invalid_argument("hybrid plan contains duplicate worker: " + worker);
+        }
+    }
+
+    const std::uint32_t base = total_layers / static_cast<std::uint32_t>(stage_count);
+    const std::uint32_t extra = total_layers % static_cast<std::uint32_t>(stage_count);
+    HybridPlan plan;
+    plan.total_layers = total_layers;
+    plan.stages.reserve(stage_count);
+    std::uint32_t next_layer = 0;
+    for (std::size_t stage = 0; stage < stage_count; ++stage)
+    {
+        const std::uint32_t count =
+            base + (static_cast<std::uint32_t>(stage) < extra ? 1U : 0U);
+        HybridStage entry;
+        entry.layers.first = next_layer;
+        entry.layers.last = next_layer + count - 1;
+        next_layer += count;
+        const auto begin = workers.begin() + static_cast<std::ptrdiff_t>(stage * replicas_per_stage);
+        entry.replicas.assign(begin,
+                              begin + static_cast<std::ptrdiff_t>(replicas_per_stage));
+        plan.stages.push_back(std::move(entry));
+    }
+    return plan;
+}
+
+void validate_hybrid_plan(const HybridPlan &plan)
+{
+    if (plan.total_layers == 0)
+    {
+        throw std::invalid_argument("hybrid plan must cover at least one layer");
+    }
+    if (plan.stages.empty())
+    {
+        throw std::invalid_argument("hybrid plan has no stages");
+    }
+    std::set<std::string> unique;
+    std::uint32_t expected_first = 0;
+    for (const auto &stage : plan.stages)
+    {
+        if (stage.replicas.empty() || stage.replicas.size() > kMaxReplicasPerStage)
+        {
+            throw std::invalid_argument("hybrid stage has an invalid replica count");
+        }
+        if (stage.layers.first != expected_first)
+        {
+            throw std::invalid_argument("hybrid layers are not contiguous");
+        }
+        if (stage.layers.last < stage.layers.first || stage.layers.last >= plan.total_layers)
+        {
+            throw std::invalid_argument("hybrid layer range is outside the model");
+        }
+        expected_first = stage.layers.last + 1;
+        for (const auto &replica : stage.replicas)
+        {
+            if (replica.empty())
+            {
+                throw std::invalid_argument("hybrid replica name must not be empty");
+            }
+            if (!unique.insert(replica).second)
+            {
+                throw std::invalid_argument("hybrid plan contains duplicate worker: " + replica);
+            }
+        }
+    }
+    if (expected_first != plan.total_layers)
+    {
+        throw std::invalid_argument("hybrid plan does not cover every model layer");
+    }
+}
+
+std::string format_hybrid_plan(const HybridPlan &plan)
+{
+    std::string text = std::to_string(plan.total_layers) + " layers:";
+    for (const auto &stage : plan.stages)
+    {
+        text += " [";
+        for (std::size_t index = 0; index < stage.replicas.size(); ++index)
+        {
+            if (index != 0)
+            {
+                text += ',';
+            }
+            text += stage.replicas[index];
+        }
+        text += "]=";
+        text += std::to_string(stage.layers.first);
+        text += '-';
+        text += std::to_string(stage.layers.last);
+    }
+    return text;
+}
+
 PartitionPlan repartition_without(const PartitionPlan &current, std::string_view failed_worker)
 {
     std::vector<std::string> remaining;
