@@ -549,6 +549,44 @@ void test_pipeline_recovery_repartitions_after_failure()
                  "recovery");
 }
 
+void test_hybrid_scheduler_uses_replicas()
+{
+    shard::WorkerRegistry registry;
+    for (int index = 0; index < 4; ++index)
+    {
+        shard::WorkerCapabilities capabilities = pipeline_capabilities(0, 23);
+        const std::string identity = "replica-" + std::to_string(index);
+        (void)registry.register_worker(
+            {identity, identity, {"127.0.0.1", static_cast<std::uint16_t>(9100 + index)},
+             capabilities});
+    }
+    const shard::HybridPlan plan =
+        shard::make_hybrid_plan(24, {"replica-0", "replica-1", "replica-2", "replica-3"}, 2);
+    std::mutex mutex;
+    std::vector<std::string> used;
+    shard::HybridScheduler scheduler(registry,
+                                     [&](const shard::WorkerRecord &worker,
+                                         std::string_view input,
+                                         std::uint32_t)
+                                     {
+                                         {
+                                             std::lock_guard lock(mutex);
+                                             used.push_back(worker.identity);
+                                         }
+                                         return std::string(input) + "->" + worker.identity;
+                                     });
+    const shard::HybridResult result =
+        scheduler.run(plan, {"one", "two", "three", "four"}, 8);
+    CHECK(result.outputs.size() == 4);
+    CHECK(result.outputs[0] == "one->replica-0->replica-2");
+    CHECK(result.outputs[1] == "two->replica-1->replica-3");
+    CHECK(result.outputs[2] == "three->replica-0->replica-2");
+    CHECK(result.outputs[3] == "four->replica-1->replica-3");
+    CHECK(used.size() == 8);
+    CHECK(result.workers.size() == 8);
+    expect_error([&] { (void)scheduler.run(plan, {}, 8); }, "at least one prompt");
+}
+
 } // namespace
 
 int main()
@@ -564,6 +602,7 @@ int main()
     test_worker_slots_allow_parallel_jobs();
     test_pipeline_stages_run_in_layer_order();
     test_pipeline_recovery_repartitions_after_failure();
+    test_hybrid_scheduler_uses_replicas();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";

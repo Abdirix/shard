@@ -8,6 +8,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace shard
@@ -29,6 +30,96 @@ std::string_view job_status_name(JobStatus status)
         return "cancelled";
     }
     return "unknown";
+}
+
+HybridScheduler::HybridScheduler(WorkerRegistry &registry, StageCallback callback)
+    : registry_(registry), callback_(std::move(callback))
+{
+    if (!callback_)
+    {
+        throw std::invalid_argument("hybrid scheduler requires a stage callback");
+    }
+}
+
+HybridResult HybridScheduler::run(const HybridPlan &plan,
+                                  const std::vector<std::string> &prompts,
+                                  std::uint32_t max_tokens) const
+{
+    validate_hybrid_plan(plan);
+    if (prompts.empty())
+    {
+        throw std::invalid_argument("hybrid run requires at least one prompt");
+    }
+    if (max_tokens == 0 || max_tokens > kMaxGenerationTokens)
+    {
+        throw std::invalid_argument("max tokens must be between 1 and 256");
+    }
+    const auto workers = registry_.workers();
+    const auto find_worker = [&](const std::string &identity) -> const WorkerRecord &
+    {
+        const auto worker = std::find_if(workers.begin(),
+                                         workers.end(),
+                                         [&](const WorkerRecord &candidate)
+                                         { return candidate.identity == identity; });
+        if (worker == workers.end())
+        {
+            throw std::runtime_error("hybrid stage worker is not registered: " + identity);
+        }
+        return *worker;
+    };
+
+    HybridResult result;
+    result.outputs.resize(prompts.size());
+    result.workers.reserve(prompts.size() * plan.stages.size());
+    std::vector<std::exception_ptr> errors(prompts.size());
+    std::vector<std::thread> threads;
+    threads.reserve(prompts.size());
+    for (std::size_t index = 0; index < prompts.size(); ++index)
+    {
+        threads.emplace_back(
+            [&, index]
+            {
+                try
+                {
+                    std::string input = prompts[index];
+                    for (const auto &stage : plan.stages)
+                    {
+                        const std::string &identity =
+                            stage.replicas[index % stage.replicas.size()];
+                        const WorkerRecord &worker = find_worker(identity);
+                        if (!worker.has_free_slot())
+                        {
+                            throw std::runtime_error("hybrid stage worker is busy: " + identity);
+                        }
+                        input = callback_(worker, input, max_tokens);
+                    }
+                    result.outputs[index] = std::move(input);
+                }
+                catch (...)
+                {
+                    errors[index] = std::current_exception();
+                }
+            });
+    }
+    for (auto &thread : threads)
+    {
+        thread.join();
+    }
+    for (const auto &error : errors)
+    {
+        if (error)
+        {
+            std::rethrow_exception(error);
+        }
+    }
+    for (std::size_t index = 0; index < prompts.size(); ++index)
+    {
+        for (const auto &stage : plan.stages)
+        {
+            result.workers.push_back(stage.replicas[index % stage.replicas.size()]);
+        }
+    }
+    return result;
 }
 
 PipelineScheduler::PipelineScheduler(WorkerRegistry &registry, StageCallback callback)

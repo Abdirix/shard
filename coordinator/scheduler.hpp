@@ -54,6 +54,31 @@ struct PipelineResult
     std::vector<std::string> recovered;
 };
 
+struct HybridResult
+{
+    std::vector<std::string> outputs;
+    std::vector<std::string> workers;
+};
+
+// Runs several prompts through a hybrid plan. Each prompt uses one replica per
+// stage, chosen round-robin so replicas serve separate prompts concurrently.
+class HybridScheduler
+{
+public:
+    using StageCallback = std::function<std::string(
+        const WorkerRecord &, std::string_view, std::uint32_t)>;
+
+    HybridScheduler(WorkerRegistry &registry, StageCallback callback);
+
+    [[nodiscard]] HybridResult run(const HybridPlan &plan,
+                                   const std::vector<std::string> &prompts,
+                                   std::uint32_t max_tokens) const;
+
+private:
+    WorkerRegistry &registry_;
+    StageCallback callback_;
+};
+
 // Runs a prompt through the workers in a partition plan in layer order.
 class PipelineScheduler
 {
