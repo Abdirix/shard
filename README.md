@@ -4,6 +4,17 @@ Shard is a small distributed inference runtime for sending GGUF model requests
 to workers on other machines. It keeps the protocol and scheduling logic
 explicit so the system can grow into a dedicated inference scheduler.
 
+## V5
+
+- Partition plans carry a revision. When a stage fails, the coordinator removes
+  it, re-splits the remaining workers, increments the revision, and replays the
+  prompt on the new topology.
+- `partition` reports the revision and every recovered worker.
+- Workers keep bounded KV checkpoint metadata and answer `CACHE_CHECKPOINT` /
+  `RESUME_REQUEST` frames; checkpoint keys bind a prompt to a model and revision.
+- KV tensor pages are not persisted yet: recovery replays the prompt, while the
+  metadata protocol is ready for real cache handoff.
+
 ## V4
 
 - Workers may advertise a pipeline stage: the model layer range they own
@@ -35,8 +46,9 @@ explicit so the system can grow into a dedicated inference scheduler.
 - `docker/docker-compose.yml` runs a coordinator and two workers with mounted
   certificates and model weights.
 
-V4 is designed for a private LAN. Stage handoff currently forwards text rather
-than activations, and Internet-facing hardening is still out of scope.
+V5 is designed for a private LAN. Stage handoff currently forwards text rather
+than activations, KV recovery replays prompts rather than restoring cache pages,
+and Internet-facing hardening is still out of scope.
 
 ## Build and test
 

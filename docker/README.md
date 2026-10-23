@@ -30,6 +30,9 @@ SHARD_MODEL_DIR=/srv/models docker compose -f docker/docker-compose.yml up --bui
   grows with the slot count. Keep `--slots 1` on memory-constrained hosts.
 - For a V4 pipeline stage, add `--model-layers 24 --layers FIRST-LAST` to the
   worker command and give each container a different, contiguous range.
+- V5 recovery re-splits the surviving stage containers after a failure. Keep at
+  least two stage workers running so a revision can be rebuilt without restarting
+  the coordinator.
 - Certificates mount read-only at `/certs`; keys must not be baked into an
   image.
 - The coordinator port is published for local console access. Worker callback

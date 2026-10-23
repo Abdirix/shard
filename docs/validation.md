@@ -74,7 +74,15 @@ stage set whose ranges do not cover the model contiguously.
     rejects the set instead of silently dropping a layer.
 23. Run `partition 24 16 PROMPT` and confirm the response passes through all
     three stages in order and the console prints each stage's output.
+24. Start the same three stages, then stop the middle worker while a
+    `partition` command is starting. Confirm the coordinator reports revision 2
+    and `recovered stage-b`, and splits the layers across the two survivors.
+25. Confirm `partition` still returns text after the recovery and that the
+    surviving workers remain `ready`.
+26. Send a `CACHE_CHECKPOINT` for a prompt, then a `RESUME_REQUEST` with the
+    same key, stage, and revision. Confirm the worker acknowledges both and
+    rejects a request with a stale revision.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring
-V4 complete.
+V5 complete.
