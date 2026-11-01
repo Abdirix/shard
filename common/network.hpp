@@ -2,9 +2,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace shard
 {
@@ -84,6 +87,29 @@ public:
 
 private:
     int fd_ = -1;
+};
+
+// Reuses idle TCP sockets so repeated jobs skip the connect handshake. TLS
+// still handshakes per stream; this only removes the TCP setup cost.
+class ConnectionPool
+{
+public:
+    explicit ConnectionPool(std::size_t max_idle_per_endpoint = 4);
+    ~ConnectionPool();
+
+    ConnectionPool(const ConnectionPool &) = delete;
+    ConnectionPool &operator=(const ConnectionPool &) = delete;
+
+    [[nodiscard]] UniqueFd acquire(const Endpoint &endpoint, int connect_timeout_seconds);
+    void release(const Endpoint &endpoint, UniqueFd socket);
+    [[nodiscard]] std::size_t idle_count(const Endpoint &endpoint) const;
+    [[nodiscard]] std::size_t reuse_count() const;
+
+private:
+    std::size_t max_idle_per_endpoint_;
+    mutable std::mutex mutex_;
+    std::map<std::string, std::vector<int>> idle_;
+    std::size_t reuse_count_ = 0;
 };
 
 [[nodiscard]] Endpoint parse_endpoint(std::string_view endpoint);

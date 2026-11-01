@@ -395,4 +395,71 @@ void cancel_remote(ByteStream &stream, std::uint32_t request_id)
     send_message(stream, make_cancel_request(request_id));
 }
 
+ConnectionPool::ConnectionPool(std::size_t max_idle_per_endpoint)
+    : max_idle_per_endpoint_(max_idle_per_endpoint)
+{
+    if (max_idle_per_endpoint_ == 0)
+    {
+        throw std::invalid_argument("connection pool size must be positive");
+    }
+}
+
+ConnectionPool::~ConnectionPool()
+{
+    std::lock_guard lock(mutex_);
+    for (auto &[endpoint, sockets] : idle_)
+    {
+        (void)endpoint;
+        for (const int fd : sockets)
+        {
+            ::close(fd);
+        }
+    }
+}
+
+UniqueFd ConnectionPool::acquire(const Endpoint &endpoint, int connect_timeout_seconds)
+{
+    const std::string key = format_endpoint(endpoint);
+    {
+        std::lock_guard lock(mutex_);
+        auto idle = idle_.find(key);
+        if (idle != idle_.end() && !idle->second.empty())
+        {
+            const int fd = idle->second.back();
+            idle->second.pop_back();
+            ++reuse_count_;
+            return UniqueFd(fd);
+        }
+    }
+    return connect_tcp(endpoint, connect_timeout_seconds);
+}
+
+void ConnectionPool::release(const Endpoint &endpoint, UniqueFd socket)
+{
+    if (!socket)
+    {
+        return;
+    }
+    std::lock_guard lock(mutex_);
+    auto &idle = idle_[format_endpoint(endpoint)];
+    if (idle.size() >= max_idle_per_endpoint_)
+    {
+        return;
+    }
+    idle.push_back(socket.release());
+}
+
+std::size_t ConnectionPool::idle_count(const Endpoint &endpoint) const
+{
+    std::lock_guard lock(mutex_);
+    const auto idle = idle_.find(format_endpoint(endpoint));
+    return idle == idle_.end() ? 0 : idle->second.size();
+}
+
+std::size_t ConnectionPool::reuse_count() const
+{
+    std::lock_guard lock(mutex_);
+    return reuse_count_;
+}
+
 } // namespace shard

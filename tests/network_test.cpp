@@ -246,6 +246,23 @@ void test_streaming_sequence_and_cancel()
     }
 }
 
+void test_connection_pool_reuses_sockets()
+{
+    shard::UniqueFd listener = shard::create_tcp_listener({"127.0.0.1", 0});
+    const shard::Endpoint endpoint{"127.0.0.1", shard::listener_port(listener.get())};
+    shard::ConnectionPool pool(2);
+    shard::UniqueFd first = pool.acquire(endpoint, 2);
+    CHECK(static_cast<bool>(first));
+    CHECK(pool.idle_count(endpoint) == 0);
+    pool.release(endpoint, std::move(first));
+    CHECK(pool.idle_count(endpoint) == 1);
+    shard::UniqueFd second = pool.acquire(endpoint, 2);
+    CHECK(static_cast<bool>(second));
+    CHECK(pool.reuse_count() == 1);
+    CHECK(pool.idle_count(endpoint) == 0);
+    expect_error([&] { (void)pool.acquire({"127.0.0.1", 1}, 1); }, "connect");
+}
+
 } // namespace
 
 int main()
@@ -259,6 +276,7 @@ int main()
         test_connect_timeout_is_bounded();
         test_streaming_round_trip();
         test_streaming_sequence_and_cancel();
+        test_connection_pool_reuses_sockets();
     }
     catch (const std::exception &error)
     {
