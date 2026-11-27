@@ -33,6 +33,9 @@ SHARD_MODEL_DIR=/srv/models docker compose -f docker/docker-compose.yml up --bui
 - V5 recovery re-splits the surviving stage containers after a failure. Keep at
   least two stage workers running so a revision can be rebuilt without restarting
   the coordinator.
+- V6 hybrid runs need a worker count divisible by the replica count. Give each
+  replica the same layer range and scale the compose service to the desired
+  replica count.
 - Certificates mount read-only at `/certs`; keys must not be baked into an
   image.
 - The coordinator port is published for local console access. Worker callback

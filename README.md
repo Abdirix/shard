@@ -4,6 +4,17 @@ Shard is a small distributed inference runtime for sending GGUF model requests
 to workers on other machines. It keeps the protocol and scheduling logic
 explicit so the system can grow into a dedicated inference scheduler.
 
+## V6
+
+- Hybrid plans combine pipeline stages with interchangeable replicas, so each
+  stage can serve several prompts concurrently.
+- `hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]` spreads a prompt batch
+  across replicas and prints each result.
+- A connection pool reuses idle TCP sockets between jobs to cut setup cost.
+- `stats` reports job totals, average queue wait, and average runtime.
+- Tensor handoff is still text-based; the hybrid topology is ready for a real
+  activation transport.
+
 ## V5
 
 - Partition plans carry a revision. When a stage fails, the coordinator removes
@@ -23,7 +34,7 @@ explicit so the system can grow into a dedicated inference scheduler.
   can print the resulting plan with `plan LAYERS [MODEL]`.
 - `partition LAYERS MAX_TOKENS PROMPT` runs a prompt through the stages in layer
   order; each stage receives the previous stage's text until tensor handoff
-  lands in V5.
+  lands in a later version.
 - Protocol version 3 carries the layer metadata while still accepting V2 and
   legacy registrations.
 
@@ -46,9 +57,10 @@ explicit so the system can grow into a dedicated inference scheduler.
 - `docker/docker-compose.yml` runs a coordinator and two workers with mounted
   certificates and model weights.
 
-V5 is designed for a private LAN. Stage handoff currently forwards text rather
-than activations, KV recovery replays prompts rather than restoring cache pages,
-and Internet-facing hardening is still out of scope.
+V6 is designed for a private LAN. Hybrid replicas and latency measurements are
+in place, but stage handoff still forwards text rather than activations, KV
+recovery replays prompts rather than restoring cache pages, and Internet-facing
+hardening is still out of scope.
 
 ## Build and test
 

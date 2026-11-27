@@ -82,7 +82,16 @@ stage set whose ranges do not cover the model contiguously.
 26. Send a `CACHE_CHECKPOINT` for a prompt, then a `RESUME_REQUEST` with the
     same key, stage, and revision. Confirm the worker acknowledges both and
     rejects a request with a stale revision.
+27. Run four workers and submit `hybrid 24 2 16 one;two;three;four`. Confirm each
+    prompt uses one replica per stage and the results are printed in order.
+28. Confirm neighbouring prompts use different replicas, so both replicas of a
+    stage appear in the worker list and complete work.
+29. Submit several `infer` jobs, wait for them to finish, and run `stats`.
+    Confirm the totals match and the average queue and runtime values are
+    non-negative.
+30. Repeat a sequence of `infer` jobs and confirm the TCP connection pool reuse
+    counter grows without changing the responses.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring
-V5 complete.
+V6 complete.

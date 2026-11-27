@@ -539,7 +539,9 @@ void test_pipeline_recovery_repartitions_after_failure()
     (void)single.register_worker(
         {"only", "o", {"127.0.0.1", 9004}, pipeline_capabilities(0, 23)});
     shard::PipelineScheduler doomed(single,
-                                    [](const shard::WorkerRecord &, std::string_view, std::uint32_t)
+                                    [](const shard::WorkerRecord &,
+                                       std::string_view,
+                                       std::uint32_t) -> std::string
                                     {
                                         throw std::runtime_error("always fails");
                                     });
