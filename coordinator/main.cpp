@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -270,6 +271,9 @@ void print_help()
                  "  plan LAYERS [MODEL]     Show the partition plan for a model\n"
                  "  partition LAYERS MAX_TOKENS PROMPT\n"
                  "                          Run a prompt through pipeline stages\n"
+                 "  hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]\n"
+                 "                          Run prompts across hybrid replicas\n"
+                 "  stats                   Show job latency and status totals\n"
                  "  infer MAX_TOKENS PROMPT Start an inference job\n"
                  "  stream MAX_TOKENS PROMPT Start a streaming inference job\n"
                  "  cancel JOB_ID           Cancel a queued or running job\n"
@@ -372,6 +376,87 @@ void run_partition(std::string_view arguments, shard::PipelineScheduler &pipelin
     std::cout << "\nPipeline response:\n" << result.text << '\n';
 }
 
+void show_stats(const shard::InferenceScheduler &scheduler)
+{
+    const shard::SchedulerStats stats = scheduler.stats();
+    std::cout << "jobs " << stats.total << "  queued " << stats.queued << "  running "
+              << stats.running << "  succeeded " << stats.succeeded << "  failed "
+              << stats.failed << "  cancelled " << stats.cancelled << "  avg queue "
+              << stats.average_queue_ms << "ms  avg runtime " << stats.average_runtime_ms
+              << "ms\n";
+}
+
+void run_hybrid(std::string_view arguments,
+                shard::HybridScheduler &hybrid,
+                const shard::WorkerRegistry &registry)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string layer_text;
+    std::string replica_text;
+    std::string token_text;
+    input >> layer_text >> replica_text >> token_text;
+    std::string prompt_line;
+    std::getline(input >> std::ws, prompt_line);
+    if (layer_text.empty() || replica_text.empty() || token_text.empty() || prompt_line.empty())
+    {
+        throw std::invalid_argument(
+            "usage: hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]");
+    }
+    const unsigned long layers = parse_number(layer_text, "layers");
+    const unsigned long replicas = parse_number(replica_text, "replicas");
+    const unsigned long tokens = parse_number(token_text, "max tokens");
+    if (layers == 0 || layers > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layers must be a positive 32-bit value");
+    }
+    if (replicas == 0 || replicas > shard::kMaxReplicasPerStage)
+    {
+        throw std::invalid_argument("replicas must be between 1 and 16");
+    }
+    if (tokens == 0 || tokens > shard::kMaxGenerationTokens)
+    {
+        throw std::invalid_argument("max tokens must be between 1 and 256");
+    }
+    std::vector<std::string> prompts;
+    std::size_t start = 0;
+    while (start <= prompt_line.size())
+    {
+        const std::size_t separator = prompt_line.find(';', start);
+        std::string prompt = prompt_line.substr(
+            start, separator == std::string::npos ? std::string::npos : separator - start);
+        const std::size_t first = prompt.find_first_not_of(" \t");
+        const std::size_t last = prompt.find_last_not_of(" \t");
+        if (first != std::string::npos)
+        {
+            prompts.push_back(prompt.substr(first, last - first + 1));
+        }
+        if (separator == std::string::npos)
+        {
+            break;
+        }
+        start = separator + 1;
+    }
+    if (prompts.empty())
+    {
+        throw std::invalid_argument("hybrid requires at least one non-empty prompt");
+    }
+    std::vector<std::string> workers;
+    for (const auto &worker : registry.workers())
+    {
+        workers.push_back(worker.identity);
+    }
+    const shard::HybridPlan plan =
+        shard::make_hybrid_plan(static_cast<std::uint32_t>(layers),
+                                workers,
+                                static_cast<std::uint32_t>(replicas));
+    const shard::HybridResult result =
+        hybrid.run(plan, prompts, static_cast<std::uint32_t>(tokens));
+    for (std::size_t index = 0; index < result.outputs.size(); ++index)
+    {
+        std::cout << "prompt " << index + 1 << ":\n" << result.outputs[index] << '\n';
+    }
+}
+
 void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler, bool streaming)
 {
     std::istringstream input{std::string(arguments)};
@@ -442,7 +527,8 @@ void list_jobs(const shard::InferenceScheduler &scheduler)
 
 void run_console(shard::WorkerRegistry &registry,
                  shard::InferenceScheduler &scheduler,
-                 shard::PipelineScheduler &pipeline)
+                 shard::PipelineScheduler &pipeline,
+                 shard::HybridScheduler &hybrid)
 {
     print_help();
     std::string line;
@@ -478,6 +564,14 @@ void run_console(shard::WorkerRegistry &registry,
             else if (command == "partition")
             {
                 run_partition(arguments, pipeline, registry);
+            }
+            else if (command == "hybrid")
+            {
+                run_hybrid(arguments, hybrid, registry);
+            }
+            else if (command == "stats")
+            {
+                show_stats(scheduler);
             }
             else if (command == "infer")
             {
@@ -572,6 +666,16 @@ int main(int argc, char **argv)
                     worker, callback_tls, options.connect_timeout_seconds, options.timeout_seconds);
                 return shard::infer_remote(stream, input, max_tokens);
             });
+        shard::HybridScheduler hybrid(
+            registry,
+            [&](const shard::WorkerRecord &worker,
+                std::string_view input,
+                std::uint32_t max_tokens) -> std::string
+            {
+                shard::TlsStream stream = connect_worker(
+                    worker, callback_tls, options.connect_timeout_seconds, options.timeout_seconds);
+                return shard::infer_remote(stream, input, max_tokens);
+            });
         std::atomic_bool stop = false;
         std::thread registration_thread(registration_loop,
                                         listener.get(),
@@ -609,7 +713,7 @@ int main(int argc, char **argv)
         }
         try
         {
-            run_console(registry, scheduler, pipeline);
+            run_console(registry, scheduler, pipeline, hybrid);
         }
         catch (...)
         {

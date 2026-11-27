@@ -587,6 +587,28 @@ void test_hybrid_scheduler_uses_replicas()
     expect_error([&] { (void)scheduler.run(plan, {}, 8); }, "at least one prompt");
 }
 
+void test_stats_track_queue_and_runtime()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker({"worker-one", "one", {"127.0.0.1", 9001}});
+    shard::InferenceScheduler scheduler(registry,
+                                        [](const shard::WorkerRecord &,
+                                           std::string_view prompt,
+                                           std::uint32_t,
+                                           const shard::StreamHooks &)
+                                        { return std::string(prompt); });
+    const std::uint64_t job = scheduler.submit("stats", 4);
+    CHECK(job == 1);
+    scheduler.wait();
+    const shard::SchedulerStats stats = scheduler.stats();
+    CHECK(stats.total == 1);
+    CHECK(stats.succeeded == 1);
+    CHECK(stats.queued == 0);
+    CHECK(stats.running == 0);
+    CHECK(stats.average_queue_ms >= 0);
+    CHECK(stats.average_runtime_ms >= 0);
+}
+
 } // namespace
 
 int main()
@@ -603,6 +625,7 @@ int main()
     test_pipeline_stages_run_in_layer_order();
     test_pipeline_recovery_repartitions_after_failure();
     test_hybrid_scheduler_uses_replicas();
+    test_stats_track_queue_and_runtime();
     if (failures != 0)
     {
         std::cerr << failures << " scheduler test(s) failed\n";

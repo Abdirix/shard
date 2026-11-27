@@ -377,6 +377,50 @@ std::vector<JobSnapshot> InferenceScheduler::jobs() const
     return result;
 }
 
+SchedulerStats InferenceScheduler::stats() const
+{
+    std::lock_guard lock(mutex_);
+    SchedulerStats result;
+    result.total = jobs_.size();
+    double queue_sum = 0;
+    double runtime_sum = 0;
+    std::size_t finished = 0;
+    for (const auto &[id, job] : jobs_)
+    {
+        (void)id;
+        switch (job.status)
+        {
+        case JobStatus::Queued:
+            ++result.queued;
+            break;
+        case JobStatus::Running:
+            ++result.running;
+            break;
+        case JobStatus::Succeeded:
+            ++result.succeeded;
+            ++finished;
+            queue_sum += static_cast<double>(job.queue_wait.count());
+            runtime_sum += static_cast<double>(job.runtime.count());
+            break;
+        case JobStatus::Failed:
+            ++result.failed;
+            ++finished;
+            queue_sum += static_cast<double>(job.queue_wait.count());
+            runtime_sum += static_cast<double>(job.runtime.count());
+            break;
+        case JobStatus::Cancelled:
+            ++result.cancelled;
+            break;
+        }
+    }
+    if (finished > 0)
+    {
+        result.average_queue_ms = queue_sum / static_cast<double>(finished);
+        result.average_runtime_ms = runtime_sum / static_cast<double>(finished);
+    }
+    return result;
+}
+
 void InferenceScheduler::wait()
 {
     std::unique_lock lock(mutex_);
@@ -433,6 +477,14 @@ void InferenceScheduler::start_job_locked(PendingJob job, WorkerRecord worker)
         snapshot->second.worker = worker.identity;
         snapshot->second.status = JobStatus::Running;
         snapshot->second.detail = "inference running";
+        const auto now = std::chrono::steady_clock::now();
+        snapshot->second.queue_wait =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - job.queued_at);
+        running_since_[job.id] = now;
+    }
+    else
+    {
+        running_since_[job.id] = std::chrono::steady_clock::now();
     }
     ++active_jobs_;
     try
@@ -501,11 +553,18 @@ void InferenceScheduler::finish_job(std::uint64_t job_id,
     {
         std::lock_guard lock(mutex_);
         const auto job = jobs_.find(job_id);
+        const auto started = running_since_.find(job_id);
         if (job != jobs_.end())
         {
             job->second.status = status;
             job->second.detail = std::move(detail);
+            if (started != running_since_.end())
+            {
+                job->second.runtime = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started->second);
+            }
         }
+        running_since_.erase(job_id);
         cancel_flags_.erase(job_id);
         if (active_jobs_ > 0)
         {

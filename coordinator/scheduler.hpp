@@ -2,6 +2,7 @@
 
 #include "coordinator/registry.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <atomic>
 #include <cstddef>
@@ -34,6 +35,20 @@ struct JobSnapshot
     std::string worker;
     JobStatus status;
     std::string detail;
+    std::chrono::milliseconds queue_wait{0};
+    std::chrono::milliseconds runtime{0};
+};
+
+struct SchedulerStats
+{
+    std::size_t total = 0;
+    std::size_t queued = 0;
+    std::size_t running = 0;
+    std::size_t succeeded = 0;
+    std::size_t failed = 0;
+    std::size_t cancelled = 0;
+    double average_queue_ms = 0;
+    double average_runtime_ms = 0;
 };
 
 [[nodiscard]] std::string_view job_status_name(JobStatus status);
@@ -125,6 +140,7 @@ public:
     // unknown or already finished jobs.
     [[nodiscard]] bool cancel(std::uint64_t job_id);
     [[nodiscard]] std::vector<JobSnapshot> jobs() const;
+    [[nodiscard]] SchedulerStats stats() const;
     // Waits until the queue is empty and no job is running.
     void wait();
 
@@ -137,6 +153,7 @@ private:
         std::uint32_t max_tokens = 0;
         ChunkSink on_chunk;
         std::shared_ptr<std::atomic_bool> cancelled;
+        std::chrono::steady_clock::time_point queued_at = std::chrono::steady_clock::now();
     };
 
     void dispatch_loop() noexcept;
@@ -163,6 +180,7 @@ private:
     std::condition_variable work_;
     std::map<std::uint64_t, JobSnapshot> jobs_;
     std::map<std::uint64_t, std::shared_ptr<std::atomic_bool>> cancel_flags_;
+    std::map<std::uint64_t, std::chrono::steady_clock::time_point> running_since_;
     std::deque<PendingJob> queue_;
     std::thread dispatcher_;
     std::size_t active_jobs_ = 0;
