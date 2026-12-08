@@ -85,6 +85,8 @@ public:
     // tokens represented by the restored state.
     [[nodiscard]] std::vector<std::uint8_t> save_state() const;
     void restore_state(const std::vector<std::uint8_t> &state, int position);
+    // Clear KV state so the context can be reused by another session.
+    void reset();
 
 private:
     void decode_batch(llama_batch &batch);

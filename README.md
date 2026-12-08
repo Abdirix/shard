@@ -212,8 +212,15 @@ prompt-prefix replay. See
 [docs/pipeline-validation.md](docs/pipeline-validation.md) for measured
 correctness and memory results.
 
+Start the coordinator with `--session-journal FILE` to persist pipeline prompts
+and generated tokens. After a coordinator restart, `sessions` lists interrupted
+work and `resume SESSION_ID` continues it. Add `--ha-lock FILE` for a durable
+standby: a second coordinator started with `--standby` takes over the lock and
+automatically resumes interrupted sessions when the active process dies.
+
 Current limits: Llama-family models only, float32 activations, a coordinator
 relay between stages, and global tensors such as the token embedding still load
-on every stage. Multi-host validation is pending.
+on every stage. See [docs/multi-host-validation.md](docs/multi-host-validation.md)
+for the physical two-host procedure.
 
 See [docs/validation.md](docs/validation.md) for the two-machine validation test.

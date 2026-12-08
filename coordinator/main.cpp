@@ -4,8 +4,10 @@
 #include "coordinator/registration.hpp"
 #include "coordinator/registry.hpp"
 #include "coordinator/scheduler.hpp"
+#include "coordinator/session_journal.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -13,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -23,6 +26,9 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,9 +46,58 @@ struct Options
     int retries = 1;
     std::size_t job_history = 1000;
     std::size_t queue_limit = 64;
+    std::string session_journal;
+    std::string ha_lock;
+    bool standby = false;
 };
 
 std::mutex output_mutex;
+// Serialize standby promotion so concurrent batch sessions do not restore onto
+// the same standby at the same time.
+std::mutex pipeline_recovery_mutex;
+std::unique_ptr<shard::SessionJournal> session_journal;
+volatile std::sig_atomic_t stop_requested = 0;
+
+void handle_stop(int)
+{
+    stop_requested = 1;
+}
+
+// The active coordinator holds an exclusive flock for its lifetime. A standby
+// blocks until the kernel releases it, then takes over the same lock.
+std::optional<shard::UniqueFd> acquire_ha_lock(const std::string &path, bool standby)
+{
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd < 0)
+    {
+        throw std::runtime_error("could not open HA lock file: " + path);
+    }
+    shard::UniqueFd lock(fd);
+    bool announced = false;
+    while (!stop_requested)
+    {
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0)
+        {
+            return std::optional<shard::UniqueFd>(std::move(lock));
+        }
+        if (errno != EWOULDBLOCK)
+        {
+            throw std::runtime_error("could not lock HA file: " +
+                                     std::string(std::strerror(errno)));
+        }
+        if (!standby)
+        {
+            throw std::runtime_error("another coordinator holds the HA lock");
+        }
+        if (!announced)
+        {
+            std::cout << "[INFO] standby waiting for the active coordinator\n";
+            announced = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    return std::nullopt;
+}
 
 void sleep_stoppable(std::chrono::milliseconds duration, const std::atomic_bool &stop)
 {
@@ -61,6 +116,8 @@ void sleep_stoppable(std::chrono::milliseconds duration, const std::atomic_bool 
     out << "Usage: " << program
         << " [--listen HOST:PORT] [--timeout SECONDS] [--connect-timeout SECONDS]"
            " [--lease SECONDS] [--retries N] [--job-history N] [--queue-limit N]"
+           " [--session-journal FILE]"
+           " [--ha-lock FILE] [--standby]"
            " --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
@@ -93,6 +150,11 @@ Options parse_options(int argc, char **argv)
         if (argument == "--help" || argument == "-h")
         {
             usage(argv[0], 0);
+        }
+        if (argument == "--standby")
+        {
+            options.standby = true;
+            continue;
         }
         if (index + 1 >= argc)
         {
@@ -157,6 +219,14 @@ Options parse_options(int argc, char **argv)
             }
             options.queue_limit = static_cast<std::size_t>(parsed);
         }
+        else if (argument == "--session-journal")
+        {
+            options.session_journal = value;
+        }
+        else if (argument == "--ha-lock")
+        {
+            options.ha_lock = value;
+        }
         else if (argument == "--cert")
         {
             options.tls.certificate = value;
@@ -178,6 +248,11 @@ Options parse_options(int argc, char **argv)
         options.tls.certificate_authority.empty())
     {
         throw std::invalid_argument("--cert, --key, and --ca are required");
+    }
+    if (options.standby && (options.ha_lock.empty() || options.session_journal.empty()))
+    {
+        throw std::invalid_argument(
+            "--standby requires --ha-lock and --session-journal");
     }
     return options;
 }
@@ -279,6 +354,8 @@ void print_help()
                  "                          Run real hidden-state layer stages\n"
                  "  pipeline-batch COUNT LAYERS MAX_TOKENS PROMPT[;PROMPT...]\n"
                  "                          Run concurrent pipeline requests\n"
+                 "  sessions                List interrupted pipeline sessions\n"
+                 "  resume SESSION_ID       Resume an interrupted pipeline session\n"
                  "  hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]\n"
                  "                          Run prompts across hybrid replicas\n"
                  "  stats                   Show job latency and status totals\n"
@@ -664,7 +741,9 @@ std::string execute_pipeline(std::string_view prompt,
                              const shard::WorkerRegistry &registry,
                              const shard::TlsContext &tls,
                              const Options &options,
-                             std::uint32_t request_id)
+                             std::uint32_t request_id,
+                             const std::vector<std::int32_t> &initial_tokens = {},
+                             const std::function<void(std::int32_t)> &on_token = {})
 {
     const shard::PipelineTopology topology = registry.pipeline_topology(layers);
     if (topology.stages.empty())
@@ -679,10 +758,18 @@ std::string execute_pipeline(std::string_view prompt,
     }
 
     std::string result;
-    std::vector<std::int32_t> generated;
+    std::vector<std::int32_t> generated = initial_tokens;
+    if (generated.size() >= tokens)
+    {
+        return result;
+    }
+    const std::uint32_t new_tokens = tokens - static_cast<std::uint32_t>(generated.size());
     std::optional<PipelineSnapshot> checkpoint;
     std::uint32_t next_checkpoint = 1;
     bool restore_attempted = false;
+    std::size_t restore_failures = 0;
+    std::unique_lock<std::mutex> recovery_lock(pipeline_recovery_mutex,
+                                              std::defer_lock);
 
     const auto handle_output = [&](const shard::PipelineOutput &output)
     {
@@ -697,6 +784,10 @@ std::string execute_pipeline(std::string_view prompt,
         if (output.token >= 0)
         {
             generated.push_back(output.token);
+            if (on_token)
+            {
+                on_token(output.token);
+            }
         }
         return output.final || output.cancelled || generated.size() >= tokens;
     };
@@ -820,7 +911,7 @@ std::string execute_pipeline(std::string_view prompt,
                         shard::send_message(
                             *streams[stage],
                             shard::make_pipeline_setup(
-                                {request_id, tokens, stage_prompt, prefix}));
+                                {request_id, new_tokens, stage_prompt, prefix}));
                     }
                     catch (const std::exception &error)
                     {
@@ -979,8 +1070,13 @@ std::string execute_pipeline(std::string_view prompt,
         {
             if (use_restore)
             {
-                restore_attempted = true;
-                checkpoint.reset();
+                // A restore can fail because a second stage died while we were
+                // connecting. Promote it and try the same checkpoint again once.
+                if (++restore_failures >= 2)
+                {
+                    restore_attempted = true;
+                    checkpoint.reset();
+                }
             }
             const bool has_standby =
                 error.stage < topology.stages.size() &&
@@ -989,6 +1085,10 @@ std::string execute_pipeline(std::string_view prompt,
             {
                 throw std::runtime_error("pipeline stage " + std::to_string(error.stage) +
                                          " failed with no standby: " + error.what());
+            }
+            if (!recovery_lock.owns_lock())
+            {
+                recovery_lock.lock();
             }
             ++active[error.stage];
             std::cerr << "[WARN] pipeline stage " << error.stage << " failed: "
@@ -1003,7 +1103,8 @@ std::string execute_pipeline(std::string_view prompt,
 void run_pipeline(std::string_view arguments,
                   const shard::WorkerRegistry &registry,
                   const shard::TlsContext &tls,
-                  const Options &options)
+                  const Options &options,
+                  shard::SessionJournal *journal)
 {
     std::istringstream input{std::string(arguments)};
     std::string layer_text;
@@ -1025,20 +1126,185 @@ void run_pipeline(std::string_view arguments,
     {
         throw std::invalid_argument("max tokens must be between 1 and 256");
     }
-    const std::string result = execute_pipeline(prompt,
-                                                static_cast<std::uint32_t>(layers),
-                                                static_cast<std::uint32_t>(tokens),
-                                                registry,
-                                                tls,
-                                                options,
-                                                1);
+
+    const std::uint32_t session_id =
+        journal != nullptr && journal->enabled()
+            ? journal->start(static_cast<std::uint32_t>(layers),
+                             static_cast<std::uint32_t>(tokens),
+                             prompt)
+            : 1;
+    const auto on_token = journal != nullptr && journal->enabled()
+                              ? std::function<void(std::int32_t)>(
+                                    [journal, session_id](std::int32_t token)
+                                    { journal->token(session_id, token); })
+                              : std::function<void(std::int32_t)>{};
+    try
+    {
+        const std::string result =
+            execute_pipeline(prompt,
+                             static_cast<std::uint32_t>(layers),
+                             static_cast<std::uint32_t>(tokens),
+                             registry,
+                             tls,
+                             options,
+                             session_id,
+                             {},
+                             on_token);
+        if (journal != nullptr && journal->enabled())
+        {
+            journal->finish(session_id, true);
+        }
+        std::cout << result << '\n';
+    }
+    catch (...)
+    {
+        if (journal != nullptr && journal->enabled())
+        {
+            journal->finish(session_id, false);
+        }
+        throw;
+    }
+}
+
+void list_sessions(shard::SessionJournal *journal)
+{
+    if (journal == nullptr || !journal->enabled())
+    {
+        std::cout << "Session journal is disabled\n";
+        return;
+    }
+    const auto entries = journal->active();
+    if (entries.empty())
+    {
+        std::cout << "No interrupted sessions\n";
+        return;
+    }
+    for (const auto &entry : entries)
+    {
+        std::cout << entry.id << "  layers " << entry.layers << "  tokens "
+                  << entry.tokens.size() << '/' << entry.max_tokens << "  "
+                  << entry.prompt << '\n';
+    }
+}
+
+void resume_session(std::string_view arguments,
+                    const shard::WorkerRegistry &registry,
+                    const shard::TlsContext &tls,
+                    const Options &options,
+                    shard::SessionJournal *journal)
+{
+    if (journal == nullptr || !journal->enabled())
+    {
+        throw std::runtime_error("session journal is disabled");
+    }
+    const std::string text(arguments);
+    if (text.empty())
+    {
+        throw std::invalid_argument("usage: resume SESSION_ID");
+    }
+    const unsigned long parsed = parse_number(text, "session id");
+    const auto entry = journal->get(static_cast<std::uint32_t>(parsed));
+    if (!entry)
+    {
+        throw std::runtime_error("unknown session id");
+    }
+    if (entry->done)
+    {
+        throw std::runtime_error("session is already finished");
+    }
+    if (entry->tokens.size() >= entry->max_tokens)
+    {
+        throw std::runtime_error("session already reached its token limit");
+    }
+    const auto on_token = [journal, id = entry->id](std::int32_t token)
+    { journal->token(id, token); };
+    const std::string result =
+        execute_pipeline(entry->prompt,
+                         entry->layers,
+                         entry->max_tokens,
+                         registry,
+                         tls,
+                         options,
+                         entry->id,
+                         entry->tokens,
+                         on_token);
+    journal->finish(entry->id, true);
     std::cout << result << '\n';
+}
+
+// Standby takeover: wait for workers, then continue every interrupted session
+// from its journaled token prefix.
+void resume_journal_sessions(shard::WorkerRegistry &registry,
+                             const shard::TlsContext &tls,
+                             const Options &options,
+                             shard::SessionJournal &journal,
+                             const std::atomic_bool &stop)
+{
+    for (const auto &entry : journal.active())
+    {
+        if (entry.tokens.size() >= entry.max_tokens)
+        {
+            journal.finish(entry.id, true);
+            continue;
+        }
+        std::cout << "[INFO] standby resuming session " << entry.id << '\n';
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        bool ready = false;
+        while (!stop.load() && !stop_requested &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            try
+            {
+                const auto topology = registry.pipeline_topology(entry.layers);
+                if (!topology.stages.empty())
+                {
+                    ready = true;
+                    break;
+                }
+            }
+            catch (const std::exception &)
+            {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        if (!ready)
+        {
+            std::cerr << "[ERROR] standby could not find workers for session "
+                      << entry.id << '\n';
+            continue;
+        }
+        const auto on_token = [&journal, id = entry.id](std::int32_t token)
+        { journal.token(id, token); };
+        try
+        {
+            const std::string result =
+                execute_pipeline(entry.prompt,
+                                 entry.layers,
+                                 entry.max_tokens,
+                                 registry,
+                                 tls,
+                                 options,
+                                 entry.id,
+                                 entry.tokens,
+                                 on_token);
+            journal.finish(entry.id, true);
+            std::cout << "[INFO] standby finished session " << entry.id << ":\n"
+                      << result << '\n';
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[ERROR] standby resume failed for session " << entry.id
+                      << ": " << error.what() << '\n';
+        }
+    }
 }
 
 void run_pipeline_batch(std::string_view arguments,
                         const shard::WorkerRegistry &registry,
                         const shard::TlsContext &tls,
-                        const Options &options)
+                        const Options &options,
+                        shard::SessionJournal *journal)
 {
     std::istringstream input{std::string(arguments)};
     std::string count_text;
@@ -1104,13 +1370,32 @@ void run_pipeline_batch(std::string_view arguments,
                 try
                 {
                     const auto request_started = std::chrono::steady_clock::now();
-                    results[index] = execute_pipeline(prompts[index % prompts.size()],
+                    const std::string &prompt = prompts[index % prompts.size()];
+                    const std::uint32_t session_id =
+                        journal != nullptr && journal->enabled()
+                            ? journal->start(static_cast<std::uint32_t>(layers),
+                                             static_cast<std::uint32_t>(tokens),
+                                             prompt)
+                            : static_cast<std::uint32_t>(1000 + index);
+                    const auto on_token =
+                        journal != nullptr && journal->enabled()
+                            ? std::function<void(std::int32_t)>(
+                                  [journal, session_id](std::int32_t token)
+                                  { journal->token(session_id, token); })
+                            : std::function<void(std::int32_t)>{};
+                    results[index] = execute_pipeline(prompt,
                                                       static_cast<std::uint32_t>(layers),
                                                       static_cast<std::uint32_t>(tokens),
                                                       registry,
                                                       tls,
                                                       options,
-                                                      static_cast<std::uint32_t>(1000 + index));
+                                                      session_id,
+                                                      {},
+                                                      on_token);
+                    if (journal != nullptr && journal->enabled())
+                    {
+                        journal->finish(session_id, true);
+                    }
                     durations[index] =
                         std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - request_started)
@@ -1299,7 +1584,8 @@ void run_console(shard::WorkerRegistry &registry,
                  shard::PipelineScheduler &pipeline,
                  shard::HybridScheduler &hybrid,
                  const shard::TlsContext &callback_tls,
-                 const Options &options)
+                 const Options &options,
+                 shard::SessionJournal *journal)
 {
     print_help();
     std::string line;
@@ -1342,11 +1628,19 @@ void run_console(shard::WorkerRegistry &registry,
             }
             else if (command == "pipeline")
             {
-                run_pipeline(arguments, registry, callback_tls, options);
+                run_pipeline(arguments, registry, callback_tls, options, journal);
             }
             else if (command == "pipeline-batch")
             {
-                run_pipeline_batch(arguments, registry, callback_tls, options);
+                run_pipeline_batch(arguments, registry, callback_tls, options, journal);
+            }
+            else if (command == "sessions")
+            {
+                list_sessions(journal);
+            }
+            else if (command == "resume")
+            {
+                resume_session(arguments, registry, callback_tls, options, journal);
             }
             else if (command == "hybrid")
             {
@@ -1388,7 +1682,32 @@ int main(int argc, char **argv)
     {
         // A dead stage must surface as an I/O error, not terminate the process.
         std::signal(SIGPIPE, SIG_IGN);
+        std::signal(SIGINT, handle_stop);
+        std::signal(SIGTERM, handle_stop);
         const Options options = parse_options(argc, argv);
+        std::optional<shard::UniqueFd> ha_lock;
+        if (!options.ha_lock.empty())
+        {
+            ha_lock = acquire_ha_lock(options.ha_lock, options.standby);
+            if (!ha_lock)
+            {
+                return 0;
+            }
+            std::cout << "[INFO] "
+                      << (options.standby ? "standby acquired" : "active holds")
+                      << " the HA lock\n";
+        }
+        if (!options.session_journal.empty())
+        {
+            session_journal =
+                std::make_unique<shard::SessionJournal>(options.session_journal);
+            const auto active = session_journal->active();
+            if (!active.empty())
+            {
+                std::cout << "[INFO] journal has " << active.size()
+                          << " interrupted session(s)\n";
+            }
+        }
         shard::TlsContext registration_tls(shard::TlsRole::Server, options.tls);
         shard::TlsContext callback_tls(shard::TlsRole::Client, options.tls);
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);
@@ -1498,7 +1817,23 @@ int main(int argc, char **argv)
         }
         try
         {
-            run_console(registry, scheduler, pipeline, hybrid, callback_tls, options);
+            if (options.standby)
+            {
+                resume_journal_sessions(registry,
+                                        callback_tls,
+                                        options,
+                                        *session_journal,
+                                        stop);
+                while (!stop.load() && !stop_requested)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            }
+            else
+            {
+                run_console(registry, scheduler, pipeline, hybrid, callback_tls, options,
+                            session_journal.get());
+            }
         }
         catch (...)
         {

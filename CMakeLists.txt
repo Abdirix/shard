@@ -29,6 +29,7 @@ add_library(shard_coordinator
     coordinator/registry.cpp
     coordinator/registration.cpp
     coordinator/scheduler.cpp
+    coordinator/session_journal.cpp
 )
 target_include_directories(shard_coordinator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(shard_coordinator PUBLIC shard_common)
@@ -44,6 +45,7 @@ install(FILES docs/validation.md DESTINATION share/doc/shard/docs)
 install(FILES docs/gpu-validation.md DESTINATION share/doc/shard/docs)
 install(FILES docs/pipeline-validation.md DESTINATION share/doc/shard/docs)
 install(FILES docs/fault-tolerance.md DESTINATION share/doc/shard/docs)
+install(FILES docs/multi-host-validation.md DESTINATION share/doc/shard/docs)
 
 if(SHARD_BUILD_WORKER)
     set(LLAMA_CPP_SOURCE "$ENV{LLAMA_CPP_SOURCE}" CACHE PATH
@@ -153,6 +155,11 @@ if(SHARD_BUILD_TESTS)
     target_compile_options(scheduler-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME scheduler COMMAND scheduler-tests)
 
+    add_executable(session-journal-tests tests/session_journal_test.cpp)
+    target_link_libraries(session-journal-tests PRIVATE shard_coordinator)
+    target_compile_options(session-journal-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME session-journal COMMAND session-journal-tests)
+
     add_executable(tls-tests tests/tls_test.cpp)
     target_link_libraries(tls-tests PRIVATE shard_common)
     target_compile_options(tls-tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -170,6 +177,6 @@ if(SHARD_BUILD_TESTS)
         COMMAND registration-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
     set_tests_properties(registration PROPERTIES FIXTURES_REQUIRED tls_certificates)
 
-    set_tests_properties(protocol partition network worker-options pipeline-protocol registry scheduler tls-certificates tls registration
+    set_tests_properties(protocol partition network worker-options pipeline-protocol registry scheduler session-journal tls-certificates tls registration
         PROPERTIES TIMEOUT 10)
 endif()

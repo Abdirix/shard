@@ -41,6 +41,8 @@ create_certificate worker-one "$output_directory/ca.crt" "$output_directory/ca.k
 create_certificate worker-two "$output_directory/ca.crt" "$output_directory/ca.key"
 create_certificate worker-three "$output_directory/ca.crt" "$output_directory/ca.key"
 create_certificate worker-four "$output_directory/ca.crt" "$output_directory/ca.key"
+create_certificate worker-five "$output_directory/ca.crt" "$output_directory/ca.key"
+create_certificate worker-six "$output_directory/ca.crt" "$output_directory/ca.key"
 create_certificate untrusted-worker \
     "$output_directory/untrusted-ca.crt" \
     "$output_directory/untrusted-ca.key"

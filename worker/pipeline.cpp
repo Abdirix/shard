@@ -377,6 +377,12 @@ std::vector<std::uint8_t> PipelineEngine::save_state() const
     return state;
 }
 
+void PipelineEngine::reset()
+{
+    llama_memory_clear(llama_get_memory(context_), true);
+    n_past_ = 0;
+}
+
 void PipelineEngine::restore_state(const std::vector<std::uint8_t> &state, int position)
 {
     if (state.empty() || position < 0)

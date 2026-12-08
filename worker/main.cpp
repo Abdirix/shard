@@ -98,10 +98,68 @@ struct WorkerState
     {
     }
 
+    // Pre-create pipeline contexts so failover restore does not pay context
+    // creation cost. The pool size follows --slots.
+    void prepare_warm_pool()
+    {
+        if (pipeline_model == nullptr || options == nullptr)
+        {
+            return;
+        }
+        warm_limit = std::max<std::size_t>(1, options->slots);
+        for (std::size_t index = 0; index < warm_limit; ++index)
+        {
+            warm.push_back(make_engine());
+        }
+        std::cout << "[INFO] warm pipeline contexts: " << warm.size() << '\n';
+    }
+
+    std::unique_ptr<shard::PipelineEngine> acquire_engine()
+    {
+        {
+            std::lock_guard lock(warm_mutex);
+            if (!warm.empty())
+            {
+                std::unique_ptr<shard::PipelineEngine> engine = std::move(warm.back());
+                warm.pop_back();
+                return engine;
+            }
+        }
+        return make_engine();
+    }
+
+    void release_engine(std::unique_ptr<shard::PipelineEngine> engine)
+    {
+        if (!engine)
+        {
+            return;
+        }
+        engine->reset();
+        std::lock_guard lock(warm_mutex);
+        if (warm.size() < warm_limit)
+        {
+            warm.push_back(std::move(engine));
+        }
+    }
+
     shard::InferenceEngine *engine = nullptr;
     shard::PipelineModel *pipeline_model = nullptr;
     const shard::WorkerOptions *options = nullptr;
     CancelRegistry cancels;
+
+private:
+    std::unique_ptr<shard::PipelineEngine> make_engine() const
+    {
+        return std::make_unique<shard::PipelineEngine>(*pipeline_model,
+                                                       options->context_size,
+                                                       options->threads,
+                                                       options->layers.first,
+                                                       options->layers.last);
+    }
+
+    std::size_t warm_limit = 1;
+    std::mutex warm_mutex;
+    std::vector<std::unique_ptr<shard::PipelineEngine>> warm;
 };
 
 void send_error(shard::ByteStream &stream, std::string message) noexcept
@@ -242,13 +300,26 @@ void serve_pipeline_connection(shard::ByteStream &stream, WorkerState &state)
     std::uint32_t restore_checkpoint = 0;
     std::uint32_t restore_position = 0;
 
-    const auto make_engine = [&state]()
+    struct EngineRecycler
     {
-        return std::make_unique<shard::PipelineEngine>(*state.pipeline_model,
-                                                       state.options->context_size,
-                                                       state.options->threads,
-                                                       state.options->layers.first,
-                                                       state.options->layers.last);
+        WorkerState &state;
+        std::unique_ptr<shard::PipelineEngine> &engine;
+        ~EngineRecycler()
+        {
+            if (engine)
+            {
+                state.release_engine(std::move(engine));
+            }
+        }
+    } recycler{state, engine};
+
+    const auto new_engine = [&]()
+    {
+        if (engine)
+        {
+            state.release_engine(std::move(engine));
+        }
+        engine = state.acquire_engine();
     };
 
     const auto complete_text = [&pending_text](std::string piece)
@@ -311,7 +382,7 @@ void serve_pipeline_connection(shard::ByteStream &stream, WorkerState &state)
                 generated = 0;
                 pending_text.clear();
                 restore_buffer.clear();
-                engine = make_engine();
+                new_engine();
                 if (!engine->is_first())
                 {
                     shard::send_message(stream, shard::make_pipeline_ready(request_id));
@@ -342,7 +413,7 @@ void serve_pipeline_connection(shard::ByteStream &stream, WorkerState &state)
                 restore_buffer.clear();
                 restore_checkpoint = 0;
                 restore_position = 0;
-                engine = make_engine();
+                new_engine();
                 shard::send_message(stream, shard::make_pipeline_ready(request_id));
             }
             else if (message.type == shard::MessageType::PipelineCheckpoint)
@@ -705,6 +776,7 @@ int main(int argc, char **argv)
 
         WorkerState state = pipeline_model != nullptr ? WorkerState(*pipeline_model, options)
                                                       : WorkerState(*engine);
+        state.prepare_warm_pool();
         std::mutex connections_mutex;
         std::vector<std::thread> connection_threads;
         std::mutex active_mutex;

@@ -74,3 +74,20 @@ prototype/failover.sh 1 models/model.gguf
 Starts three stages plus a standby for the selected stage, kills the active
 standby's peer mid-generation, and checks that replay produces the same text.
 The argument is `0`, `1`, or `2`.
+
+## Multiple failures and coordinator resume
+
+```bash
+WORKER="$PWD/build-pipeline/shard-worker" \
+COORDINATOR="$PWD/build/shard-coordinator" \
+prototype/multi_failover.sh models/model.gguf
+
+WORKER="$PWD/build-pipeline/shard-worker" \
+COORDINATOR="$PWD/build/shard-coordinator" \
+prototype/journal_resume.sh models/model.gguf
+```
+
+`multi_failover.sh` kills two active stages with standbys. `journal_resume.sh`
+kills the coordinator mid-generation, restarts it, and resumes the journaled
+session. `ha_failover.sh` runs a standby coordinator, kills the active one, and
+verifies the standby takes over the lock and auto-resumes the session.
