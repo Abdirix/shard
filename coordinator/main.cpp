@@ -1,6 +1,7 @@
 #include "common/network.hpp"
 #include "common/protocol.hpp"
 #include "common/tls.hpp"
+#include "coordinator/pipeline_jobs.hpp"
 #include "coordinator/registration.hpp"
 #include "coordinator/registry.hpp"
 #include "coordinator/scheduler.hpp"
@@ -21,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -49,6 +51,14 @@ struct Options
     std::string session_journal;
     std::string ha_lock;
     bool standby = false;
+    bool pipeline_only = false;
+    enum class ExecutionMode
+    {
+        Pipeline,
+        Worker,
+    };
+    ExecutionMode execution = ExecutionMode::Pipeline;
+    std::uint32_t pipeline_layers = 0;
 };
 
 std::mutex output_mutex;
@@ -117,7 +127,8 @@ void sleep_stoppable(std::chrono::milliseconds duration, const std::atomic_bool 
         << " [--listen HOST:PORT] [--timeout SECONDS] [--connect-timeout SECONDS]"
            " [--lease SECONDS] [--retries N] [--job-history N] [--queue-limit N]"
            " [--session-journal FILE]"
-           " [--ha-lock FILE] [--standby]"
+           " [--ha-lock FILE] [--standby] [--pipeline-only]"
+           " [--execution pipeline|worker] [--pipeline-layers N]"
            " --cert FILE --key FILE --ca FILE\n";
     std::exit(status);
 }
@@ -154,6 +165,12 @@ Options parse_options(int argc, char **argv)
         if (argument == "--standby")
         {
             options.standby = true;
+            continue;
+        }
+        if (argument == "--pipeline-only")
+        {
+            options.pipeline_only = true;
+            options.execution = Options::ExecutionMode::Pipeline;
             continue;
         }
         if (index + 1 >= argc)
@@ -227,6 +244,31 @@ Options parse_options(int argc, char **argv)
         {
             options.ha_lock = value;
         }
+        else if (argument == "--execution")
+        {
+            if (value == "pipeline")
+            {
+                options.execution = Options::ExecutionMode::Pipeline;
+            }
+            else if (value == "worker")
+            {
+                options.execution = Options::ExecutionMode::Worker;
+            }
+            else
+            {
+                throw std::invalid_argument("--execution must be pipeline or worker");
+            }
+        }
+        else if (argument == "--pipeline-layers")
+        {
+            const auto parsed = parse_number(value, "pipeline layers");
+            if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
+            {
+                throw std::invalid_argument(
+                    "pipeline layers must be a positive 32-bit value");
+            }
+            options.pipeline_layers = static_cast<std::uint32_t>(parsed);
+        }
         else if (argument == "--cert")
         {
             options.tls.certificate = value;
@@ -253,6 +295,11 @@ Options parse_options(int argc, char **argv)
     {
         throw std::invalid_argument(
             "--standby requires --ha-lock and --session-journal");
+    }
+    if (options.pipeline_only && options.execution == Options::ExecutionMode::Worker)
+    {
+        throw std::invalid_argument(
+            "--pipeline-only cannot be combined with --execution worker");
     }
     return options;
 }
@@ -342,29 +389,33 @@ shard::TlsStream connect_worker(const shard::WorkerRecord &worker,
     }
 }
 
-void print_help()
+void print_help(bool include_legacy)
 {
-    std::cout << "Commands:\n"
+    std::cout << "Commands (primary path: pipeline):\n"
                  "  workers                 List registered workers\n"
-                 "  plan LAYERS [MODEL]     Show the partition plan for a model\n"
                  "  topology LAYERS [MODEL] Show pipeline stages and standbys\n"
-                 "  partition LAYERS MAX_TOKENS PROMPT\n"
-                 "                          Run a prompt through simulated stages\n"
+                 "  infer MAX_TOKENS PROMPT Run a pipeline inference job\n"
+                 "  stream MAX_TOKENS PROMPT Stream a pipeline inference job\n"
                  "  pipeline LAYERS MAX_TOKENS PROMPT\n"
-                 "                          Run real hidden-state layer stages\n"
+                 "                          Run a synchronous pipeline request\n"
                  "  pipeline-batch COUNT LAYERS MAX_TOKENS PROMPT[;PROMPT...]\n"
                  "                          Run concurrent pipeline requests\n"
                  "  sessions                List interrupted pipeline sessions\n"
                  "  resume SESSION_ID       Resume an interrupted pipeline session\n"
-                 "  hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]\n"
-                 "                          Run prompts across hybrid replicas\n"
                  "  stats                   Show job latency and status totals\n"
-                 "  infer MAX_TOKENS PROMPT Start an inference job\n"
-                 "  stream MAX_TOKENS PROMPT Start a streaming inference job\n"
-                 "  cancel JOB_ID           Cancel a queued or running job\n"
                  "  jobs                    Show inference jobs and results\n"
-                 "  help                    Show this help\n"
+                 "  cancel JOB_ID           Cancel a queued or running job\n"
+                 "  help [legacy]           Show help, or hidden legacy commands\n"
                  "  quit                    Stop the coordinator\n";
+    if (include_legacy)
+    {
+        std::cout << "Legacy commands:\n"
+                     "  plan LAYERS [MODEL]     Show the partition plan\n"
+                     "  partition LAYERS MAX_TOKENS PROMPT\n"
+                     "                          Run text-based simulated stages\n"
+                     "  hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]\n"
+                     "                          Run text-based hybrid replicas\n";
+    }
 }
 
 void list_workers(const shard::WorkerRegistry &registry)
@@ -743,7 +794,9 @@ std::string execute_pipeline(std::string_view prompt,
                              const Options &options,
                              std::uint32_t request_id,
                              const std::vector<std::int32_t> &initial_tokens = {},
-                             const std::function<void(std::int32_t)> &on_token = {})
+                             const std::function<void(std::int32_t)> &on_token = {},
+                             const std::function<void(std::string_view)> &on_text = {},
+                             const std::shared_ptr<std::atomic_bool> &cancelled = {})
 {
     const shard::PipelineTopology topology = registry.pipeline_topology(layers);
     if (topology.stages.empty())
@@ -780,6 +833,10 @@ std::string execute_pipeline(std::string_view prompt,
         if (!output.text.empty())
         {
             result += output.text;
+            if (on_text)
+            {
+                on_text(output.text);
+            }
         }
         if (output.token >= 0)
         {
@@ -790,6 +847,14 @@ std::string execute_pipeline(std::string_view prompt,
             }
         }
         return output.final || output.cancelled || generated.size() >= tokens;
+    };
+
+    const auto check_cancel = [&]()
+    {
+        if (cancelled && cancelled->load())
+        {
+            throw std::runtime_error("pipeline cancelled");
+        }
     };
 
     const auto maybe_checkpoint =
@@ -818,6 +883,7 @@ std::string execute_pipeline(std::string_view prompt,
 
     for (std::size_t attempt = 0; attempt < max_attempts; ++attempt)
     {
+        check_cancel();
         const bool use_restore =
             checkpoint.has_value() && !restore_attempted && topology.stages.size() > 1;
         std::cerr << "[INFO] pipeline attempt " << attempt + 1
@@ -856,6 +922,7 @@ std::string execute_pipeline(std::string_view prompt,
                      index < generated.size();
                      ++index)
                 {
+                    check_cancel();
                     try
                     {
                         shard::send_message(
@@ -939,6 +1006,7 @@ std::string execute_pipeline(std::string_view prompt,
                     bool single_done = handle_output(single);
                     while (!single_done)
                     {
+                        check_cancel();
                         try
                         {
                             shard::send_message(
@@ -998,6 +1066,7 @@ std::string execute_pipeline(std::string_view prompt,
                     shard::parse_pipeline_activation(first);
                 while (true)
                 {
+                    check_cancel();
                     output = forward_pipeline_activation(streams, 1, activation);
                     if (activation.final_chunk)
                     {
@@ -1032,6 +1101,7 @@ std::string execute_pipeline(std::string_view prompt,
 
             while (!done)
             {
+                check_cancel();
                 try
                 {
                     shard::send_message(
@@ -1430,8 +1500,20 @@ void run_pipeline_batch(std::string_view arguments,
               << (static_cast<double>(requests) * 1000.0 / total_ms) << " req/s)\n";
 }
 
-void show_stats(const shard::InferenceScheduler &scheduler)
+void show_stats(const shard::InferenceScheduler &scheduler,
+                const shard::PipelineJobManager &pipeline_jobs,
+                const Options &options)
 {
+    if (options.execution == Options::ExecutionMode::Pipeline)
+    {
+        const shard::PipelineJobStats stats = pipeline_jobs.stats();
+        std::cout << "jobs " << stats.total << "  queued " << stats.queued << "  running "
+                  << stats.running << "  succeeded " << stats.succeeded << "  failed "
+                  << stats.failed << "  cancelled " << stats.cancelled << "  avg queue "
+                  << stats.average_queue_ms << "ms  avg runtime "
+                  << stats.average_runtime_ms << "ms\n";
+        return;
+    }
     const shard::SchedulerStats stats = scheduler.stats();
     std::cout << "jobs " << stats.total << "  queued " << stats.queued << "  running "
               << stats.running << "  succeeded " << stats.succeeded << "  failed "
@@ -1511,7 +1593,30 @@ void run_hybrid(std::string_view arguments,
     }
 }
 
-void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler, bool streaming)
+std::uint32_t resolve_pipeline_layers(const shard::WorkerRegistry &registry,
+                                      std::uint32_t configured)
+{
+    if (configured > 0)
+    {
+        return configured;
+    }
+    std::set<std::uint32_t> layers;
+    for (const auto &worker : registry.workers())
+    {
+        if (worker.capabilities.partitioning && worker.capabilities.model_layers > 0)
+        {
+            layers.insert(worker.capabilities.model_layers);
+        }
+    }
+    return layers.size() == 1 ? *layers.begin() : 0;
+}
+
+void submit_job(std::string_view arguments,
+                shard::InferenceScheduler &scheduler,
+                shard::PipelineJobManager &pipeline_jobs,
+                const shard::WorkerRegistry &registry,
+                const Options &options,
+                bool streaming)
 {
     std::istringstream input{std::string(arguments)};
     std::string token_text;
@@ -1529,6 +1634,7 @@ void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler
         throw std::invalid_argument("max tokens must be between 1 and 256");
     }
     shard::ChunkSink on_chunk;
+    shard::PipelineJobManager::TextSink on_text;
     if (streaming)
     {
         on_chunk = [](std::string_view chunk)
@@ -1536,8 +1642,30 @@ void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler
             std::lock_guard lock(output_mutex);
             std::cout << chunk << std::flush;
         };
+        on_text = [](std::string_view chunk)
+        {
+            std::lock_guard lock(output_mutex);
+            std::cout << chunk << std::flush;
+        };
         std::cout << "Streaming response:\n";
     }
+
+    if (options.execution == Options::ExecutionMode::Pipeline)
+    {
+        const std::uint32_t layers =
+            resolve_pipeline_layers(registry, options.pipeline_layers);
+        if (layers == 0)
+        {
+            throw std::runtime_error(
+                "no pipeline topology: start stage workers with "
+                "--model-layers/--layers or pass --pipeline-layers");
+        }
+        const std::uint32_t job_id = pipeline_jobs.submit(
+            std::move(prompt), layers, static_cast<std::uint32_t>(parsed), on_text);
+        std::cout << "Started job " << job_id << '\n';
+        return;
+    }
+
     const std::uint64_t job_id = scheduler.submit(
         std::move(prompt), static_cast<std::uint32_t>(parsed), std::move(on_chunk));
     if (streaming)
@@ -1549,7 +1677,10 @@ void submit_job(std::string_view arguments, shard::InferenceScheduler &scheduler
     std::cout << "Started job " << job_id << '\n';
 }
 
-void cancel_job(std::string_view argument, shard::InferenceScheduler &scheduler)
+void cancel_job(std::string_view argument,
+                shard::InferenceScheduler &scheduler,
+                shard::PipelineJobManager &pipeline_jobs,
+                const Options &options)
 {
     const std::string text(argument);
     if (text.empty())
@@ -1557,15 +1688,36 @@ void cancel_job(std::string_view argument, shard::InferenceScheduler &scheduler)
         throw std::invalid_argument("usage: cancel JOB_ID");
     }
     const unsigned long job_id = parse_number(text, "job id");
-    if (!scheduler.cancel(job_id))
+    const bool cancelled =
+        options.execution == Options::ExecutionMode::Pipeline
+            ? pipeline_jobs.cancel(static_cast<std::uint32_t>(job_id))
+            : scheduler.cancel(job_id);
+    if (!cancelled)
     {
         throw std::runtime_error("job " + text + " is not running");
     }
     std::cout << "Cancellation requested for job " << job_id << '\n';
 }
 
-void list_jobs(const shard::InferenceScheduler &scheduler)
+void list_jobs(const shard::InferenceScheduler &scheduler,
+               const shard::PipelineJobManager &pipeline_jobs,
+               const Options &options)
 {
+    if (options.execution == Options::ExecutionMode::Pipeline)
+    {
+        const auto jobs = pipeline_jobs.jobs();
+        if (jobs.empty())
+        {
+            std::cout << "No jobs submitted\n";
+            return;
+        }
+        for (const auto &job : jobs)
+        {
+            std::cout << job.id << "  " << shard::pipeline_job_status_name(job.status)
+                      << "  " << job.detail << '\n';
+        }
+        return;
+    }
     const auto jobs = scheduler.jobs();
     if (jobs.empty())
     {
@@ -1583,11 +1735,12 @@ void run_console(shard::WorkerRegistry &registry,
                  shard::InferenceScheduler &scheduler,
                  shard::PipelineScheduler &pipeline,
                  shard::HybridScheduler &hybrid,
+                 shard::PipelineJobManager &pipeline_jobs,
                  const shard::TlsContext &callback_tls,
                  const Options &options,
                  shard::SessionJournal *journal)
 {
-    print_help();
+    print_help(false);
     std::string line;
     while (std::cout << "shard> " && std::getline(std::cin, line))
     {
@@ -1602,9 +1755,16 @@ void run_console(shard::WorkerRegistry &registry,
             {
                 return;
             }
+            const bool legacy_command =
+                command == "plan" || command == "partition" || command == "hybrid";
+            if (options.pipeline_only && legacy_command)
+            {
+                std::cerr << "[ERROR] legacy command disabled in pipeline-only mode\n";
+                continue;
+            }
             if (command == "help")
             {
-                print_help();
+                print_help(arguments == "legacy");
             }
             else if (command == "workers")
             {
@@ -1612,7 +1772,7 @@ void run_console(shard::WorkerRegistry &registry,
             }
             else if (command == "jobs")
             {
-                list_jobs(scheduler);
+                list_jobs(scheduler, pipeline_jobs, options);
             }
             else if (command == "plan")
             {
@@ -1648,19 +1808,19 @@ void run_console(shard::WorkerRegistry &registry,
             }
             else if (command == "stats")
             {
-                show_stats(scheduler);
+                show_stats(scheduler, pipeline_jobs, options);
             }
             else if (command == "infer")
             {
-                submit_job(arguments, scheduler, false);
+                submit_job(arguments, scheduler, pipeline_jobs, registry, options, false);
             }
             else if (command == "stream")
             {
-                submit_job(arguments, scheduler, true);
+                submit_job(arguments, scheduler, pipeline_jobs, registry, options, true);
             }
             else if (command == "cancel")
             {
-                cancel_job(arguments, scheduler);
+                cancel_job(arguments, scheduler, pipeline_jobs, options);
             }
             else if (!command.empty())
             {
@@ -1780,6 +1940,28 @@ int main(int argc, char **argv)
                     worker, callback_tls, options.connect_timeout_seconds, options.timeout_seconds);
                 return shard::infer_remote(stream, input, max_tokens);
             });
+        shard::PipelineJobManager pipeline_jobs(
+            [&](std::string_view prompt,
+                std::uint32_t layers,
+                std::uint32_t max_tokens,
+                std::uint32_t request_id,
+                shard::PipelineJobManager::TextSink on_text,
+                std::shared_ptr<std::atomic_bool> cancelled) -> std::string
+            {
+                return execute_pipeline(prompt,
+                                        layers,
+                                        max_tokens,
+                                        registry,
+                                        callback_tls,
+                                        options,
+                                        request_id,
+                                        {},
+                                        {},
+                                        on_text,
+                                        cancelled);
+            },
+            options.queue_limit,
+            options.job_history);
         std::atomic_bool stop = false;
         std::thread registration_thread(registration_loop,
                                         listener.get(),
@@ -1808,7 +1990,13 @@ int main(int argc, char **argv)
                 maintenance_thread.join();
             }
             scheduler.wait();
+            pipeline_jobs.wait();
         };
+        std::cout << "[INFO] Execution mode: "
+                  << (options.execution == Options::ExecutionMode::Pipeline
+                          ? "pipeline (one active)"
+                          : "single-worker baseline")
+                  << '\n';
         std::cout << "[INFO] Listening for workers on " << shard::format_endpoint(options.listen)
                   << '\n';
         if (options.lease_seconds > 0)
@@ -1831,8 +2019,8 @@ int main(int argc, char **argv)
             }
             else
             {
-                run_console(registry, scheduler, pipeline, hybrid, callback_tls, options,
-                            session_journal.get());
+                run_console(registry, scheduler, pipeline, hybrid, pipeline_jobs,
+                            callback_tls, options, session_journal.get());
             }
         }
         catch (...)

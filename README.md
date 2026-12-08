@@ -16,9 +16,10 @@ to an NVIDIA GPU.
 - Requests wait in a bounded queue (`--queue-limit`) instead of failing when all
   workers are busy; a worker with `--slots N` serves up to N requests
   concurrently over one loaded model.
-- `infer MAX_TOKENS PROMPT` returns one response; `stream MAX_TOKENS PROMPT`
-  delivers UTF-8 token chunks as they are generated, and `cancel JOB_ID` stops
-  queued or running work.
+- `infer MAX_TOKENS PROMPT` runs one pipeline job and returns its response;
+  `stream MAX_TOKENS PROMPT` emits UTF-8 chunks as the last stage produces them.
+  One pipeline is active at a time and additional jobs queue; `cancel JOB_ID`
+  stops queued or running pipeline jobs.
 - Workers may advertise a pipeline stage with
   `--model-layers N --layers FIRST-LAST`; `plan LAYERS [MODEL]` prints the
   resulting layer plan, and `partition LAYERS MAX_TOKENS PROMPT` runs the stages
@@ -36,9 +37,27 @@ to an NVIDIA GPU.
   across replicas and prints each result.
 - `stats` reports job totals, average queue wait, and average runtime.
 
-Shard is designed for a private LAN. Stage handoff still forwards text rather
-than activations, KV recovery replays prompts rather than restoring cache
-pages, and Internet-facing hardening is out of scope.
+### Key Goals
+
+- Make real layer pipelining the primary execution path: each stage owns a
+  contiguous layer range and forwards hidden states over the network, not text.
+- Make stage failure recoverable: active/standby replicas, KV checkpoint and
+  restore, deterministic replay, and no duplicated output.
+- Make coordinator failure recoverable: a durable journal, `sessions`/`resume`,
+  and a standby coordinator that takes over through an HA lock.
+- Shard memory with the compute: each stage loads only its layer tensors and KV
+  cache, while global tensors are minimized.
+- Keep the transport and scheduler explicit: framed binary protocol, mutual TLS
+  on a private LAN, bounded queues, and clear topology/ownership rules.
+- Support Llama-family [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
+  models through a pinned [llama.cpp](https://github.com/ggml-org/llama.cpp)
+  revision, with optional CUDA offload.
+- Validate the same behavior across multiple physical hosts, not just loopback.
+
+Shard is designed for a private LAN. The real `pipeline` path uses activation
+handoff and KV checkpoint restore; the legacy `partition` path still forwards
+text. Coordinator HA supports standby takeover with journal resume; transparent
+client failover and Internet-facing hardening are out of scope.
 
 ## Build and test
 
@@ -72,23 +91,43 @@ nix run path:.#coordinator -- \
   --ca certs/ca.crt
 ```
 
-Start a worker, replacing the coordinator address and model path:
+Start one worker per layer range. For a 22-layer model split in half:
 
 ```bash
 nix run path:.#worker -- \
   --model /path/to/model.gguf \
+  --model-layers 22 --layers 0-10 \
   --listen 0.0.0.0:9001 \
   --coordinator 192.168.1.10:9000 \
   --cert certs/worker-one.crt \
   --key certs/worker-one.key \
   --ca certs/ca.crt
+
+nix run path:.#worker -- \
+  --model /path/to/model.gguf \
+  --model-layers 22 --layers 11-21 \
+  --listen 0.0.0.0:9002 \
+  --coordinator 192.168.1.10:9000 \
+  --cert certs/worker-two.crt \
+  --key certs/worker-two.key \
+  --ca certs/ca.crt
 ```
 
-The coordinator accepts `workers`, `infer MAX_TOKENS PROMPT`,
-`stream MAX_TOKENS PROMPT`, `cancel JOB_ID`, `jobs`, `help`, and `quit`. Open the
-coordinator registration port and each worker callback port only on the private
-network. `stream` prints tokens as they arrive; `infer` keeps the original
-single-response behavior and still works with legacy workers.
+The coordinator's primary commands are `infer`, `stream`, `pipeline`,
+`pipeline-batch`, `topology`, `sessions`, `resume`, `jobs`, `stats`, `cancel`,
+`help`, and `quit`. `infer` and `stream` run the real hidden-state pipeline and
+queue behind one active pipeline. Open the coordinator registration port and
+each worker callback port only on the private network.
+
+`partition`, `hybrid`, and `plan` remain available as legacy commands but are
+hidden from the default help; use `help legacy` to list them.
+
+### Single-worker baseline
+
+For the old single-worker path, start the coordinator with
+`--execution worker` and a worker without `--model-layers`. `infer` and `stream`
+then use that worker instead of a pipeline. This mode is a compatibility
+baseline, not the default.
 
 ### Lifecycle controls
 
@@ -158,11 +197,14 @@ GPU execution is validated separately. All automated tests and the current
 benchmark workflow run on CPU; see [docs/gpu-validation.md](docs/gpu-validation.md)
 for the manual GPU checklist.
 
-## Layer pipelining (prototype)
+## Layer pipelining
 
-`pipeline` runs real layer pipelining. Each worker loads only its own layer
-range, the first stage tokenizes, intermediate stages exchange hidden states,
-and the last stage samples. `partition` remains the older text-based simulation.
+Real layer pipelining is the primary execution path. Each worker loads only its
+own layer range, the first stage tokenizes, intermediate stages exchange hidden
+states, and the last stage samples. `infer` and `stream` submit pipeline jobs;
+`pipeline` runs one synchronously, and `pipeline-batch` runs an explicit
+concurrent batch (an override of the default one-active pipeline). `partition`
+remains the older text-based simulation.
 
 The build applies `patches/llama-pipeline.patch` to a writable copy of the
 configured llama.cpp tree automatically:
@@ -194,6 +236,8 @@ Start workers with explicit layer ranges:
 Then run:
 
 ```
+infer 8 The capital of France is
+stream 8 The capital of France is
 topology 22
 pipeline 22 8 The capital of France is
 pipeline-batch 2 22 8 The capital of France is;The capital of Germany is

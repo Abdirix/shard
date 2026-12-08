@@ -91,6 +91,36 @@ The same restore works when stage 0 or stage 2 is killed. All three cases
 produce the uninterrupted output ` Paris.\n\n2. B.` See
 `docs/fault-tolerance.md` for the recovery model and limits.
 
+## Primary path: infer and stream
+
+`infer` and `stream` now run through the pipeline job manager. One pipeline is
+active at a time; additional jobs queue. `jobs`, `stats`, and `cancel` work on
+pipeline jobs.
+
+Verified on the two-stage loopback topology:
+
+```
+Execution mode: pipeline (one active)
+Started job 1
+1  succeeded   Paris.
+jobs 1  queued 0  running 0  succeeded 1  failed 0  cancelled 0 ...
+Started job 2
+ Berlin.
+2. The capital
+2  succeeded   Berlin.
+```
+
+Cancelling a running 32-token job produced `1  cancelled  cancelled` and
+`cancelled 1` in `stats`. With no stage workers registered, `infer` reports:
+
+```
+[ERROR] no pipeline topology: start stage workers with --model-layers/--layers
+or pass --pipeline-layers
+```
+
+Legacy `partition`, `hybrid`, and `plan` are hidden from default help; `help
+legacy` lists them. `--pipeline-only` rejects those legacy commands.
+
 ## Limitations
 
 - Only Llama-family models are supported by the llama.cpp patch.
