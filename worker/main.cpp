@@ -3,6 +3,7 @@
 #include "common/protocol.hpp"
 #include "common/tls.hpp"
 #include "worker/inference.hpp"
+#include "worker/options.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,25 +36,6 @@ void handle_signal(int)
     stop_requested = 1;
 }
 
-struct Options
-{
-    std::string model_path;
-    shard::Endpoint listen{"0.0.0.0", 9001};
-    shard::Endpoint coordinator{"", 0};
-    shard::TlsCredentials tls;
-    std::uint32_t context_size = 2048;
-    std::uint32_t slots = 1;
-    int threads = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
-    int timeout_seconds = 300;
-    int heartbeat_seconds = 30;
-    bool once = false;
-    // Optional pipeline-stage metadata. When model_layers is set the worker
-    // advertises the inclusive layer range it owns.
-    std::uint32_t model_layers = 0;
-    shard::LayerRange layers;
-    bool has_explicit_layers = false;
-};
-
 bool sleep_stoppable(std::chrono::seconds duration)
 {
     for (std::chrono::seconds elapsed{0}; elapsed < duration && !stop_requested; ++elapsed)
@@ -61,191 +43,6 @@ bool sleep_stoppable(std::chrono::seconds duration)
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
     return !stop_requested;
-}
-
-unsigned long parse_number(std::string_view text, std::string_view name)
-{
-    std::size_t consumed = 0;
-    unsigned long value = 0;
-    try
-    {
-        value = std::stoul(std::string(text), &consumed);
-    }
-    catch (const std::exception &)
-    {
-        throw std::invalid_argument(std::string(name) + " must be a number");
-    }
-    if (consumed != text.size())
-    {
-        throw std::invalid_argument(std::string(name) + " must be a number");
-    }
-    return value;
-}
-
-shard::LayerRange parse_layer_range(std::string_view text)
-{
-    const std::size_t dash = text.find('-');
-    if (dash == std::string_view::npos || dash == 0 || dash + 1 == text.size())
-    {
-        throw std::invalid_argument("layers must be written FIRST-LAST");
-    }
-    const auto first = parse_number(text.substr(0, dash), "first layer");
-    const auto last = parse_number(text.substr(dash + 1), "last layer");
-    if (last < first || last > std::numeric_limits<std::uint32_t>::max())
-    {
-        throw std::invalid_argument("layer range must be ordered and fit in 32 bits");
-    }
-    return {static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(last)};
-}
-
-[[noreturn]] void usage(const char *program, int status)
-{
-    std::ostream &out = status == 0 ? std::cout : std::cerr;
-    out << "Usage: " << program
-        << " --model FILE.gguf --coordinator HOST:PORT [--listen HOST:PORT]"
-           " [--context TOKENS] [--slots N] [--threads N] [--heartbeat SECONDS]"
-           " [--timeout SECONDS] [--model-layers N] [--layers FIRST-LAST] [--once]"
-           " --cert FILE --key FILE --ca FILE\n";
-    std::exit(status);
-}
-
-Options parse_options(int argc, char **argv)
-{
-    Options options;
-    for (int index = 1; index < argc; ++index)
-    {
-        const std::string_view argument = argv[index];
-        if (argument == "--help" || argument == "-h")
-        {
-            usage(argv[0], 0);
-        }
-        if (argument == "--once")
-        {
-            options.once = true;
-            continue;
-        }
-        if (index + 1 >= argc)
-        {
-            throw std::invalid_argument(std::string(argument) + " requires a value");
-        }
-        const std::string_view value = argv[++index];
-        if (argument == "--model")
-        {
-            options.model_path = value;
-        }
-        else if (argument == "--listen")
-        {
-            options.listen = shard::parse_endpoint(value);
-        }
-        else if (argument == "--coordinator")
-        {
-            options.coordinator = shard::parse_endpoint(value);
-        }
-        else if (argument == "--context")
-        {
-            const auto parsed = parse_number(value, "context");
-            if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
-            {
-                throw std::invalid_argument("context must be a positive 32-bit value");
-            }
-            options.context_size = static_cast<std::uint32_t>(parsed);
-        }
-        else if (argument == "--slots")
-        {
-            const auto parsed = parse_number(value, "slots");
-            if (parsed == 0 || parsed > 64)
-            {
-                throw std::invalid_argument("slots must be between 1 and 64");
-            }
-            options.slots = static_cast<std::uint32_t>(parsed);
-        }
-        else if (argument == "--model-layers")
-        {
-            const auto parsed = parse_number(value, "model layers");
-            if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
-            {
-                throw std::invalid_argument("model layers must be a positive 32-bit value");
-            }
-            options.model_layers = static_cast<std::uint32_t>(parsed);
-        }
-        else if (argument == "--layers")
-        {
-            options.layers = parse_layer_range(value);
-            options.has_explicit_layers = true;
-        }
-        else if (argument == "--threads")
-        {
-            const auto parsed = parse_number(value, "threads");
-            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
-            {
-                throw std::invalid_argument("threads must be a positive integer");
-            }
-            options.threads = static_cast<int>(parsed);
-        }
-        else if (argument == "--heartbeat")
-        {
-            const auto parsed = parse_number(value, "heartbeat");
-            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
-            {
-                throw std::invalid_argument("heartbeat must be a positive number of seconds");
-            }
-            options.heartbeat_seconds = static_cast<int>(parsed);
-        }
-        else if (argument == "--timeout")
-        {
-            const auto parsed = parse_number(value, "timeout");
-            if (parsed == 0 || parsed > static_cast<unsigned long>(std::numeric_limits<int>::max()))
-            {
-                throw std::invalid_argument("timeout must be a positive number of seconds");
-            }
-            options.timeout_seconds = static_cast<int>(parsed);
-        }
-        else if (argument == "--cert")
-        {
-            options.tls.certificate = value;
-        }
-        else if (argument == "--key")
-        {
-            options.tls.private_key = value;
-        }
-        else if (argument == "--ca")
-        {
-            options.tls.certificate_authority = value;
-        }
-        else
-        {
-            throw std::invalid_argument("unknown option: " + std::string(argument));
-        }
-    }
-    if (options.model_path.empty())
-    {
-        throw std::invalid_argument("--model is required");
-    }
-    if (options.coordinator.host.empty())
-    {
-        throw std::invalid_argument("--coordinator is required");
-    }
-    if (options.tls.certificate.empty() || options.tls.private_key.empty() ||
-        options.tls.certificate_authority.empty())
-    {
-        throw std::invalid_argument("--cert, --key, and --ca are required");
-    }
-    if (options.has_explicit_layers && options.model_layers == 0)
-    {
-        throw std::invalid_argument("--layers requires --model-layers");
-    }
-    if (options.model_layers > 0)
-    {
-        if (!options.has_explicit_layers)
-        {
-            options.layers = {0, options.model_layers - 1};
-        }
-        if (options.layers.last >= options.model_layers)
-        {
-            throw std::invalid_argument("layer range must stay inside --model-layers");
-        }
-    }
-    return options;
 }
 
 std::string model_display_name(const std::string &path)
@@ -391,7 +188,7 @@ void serve_connection(shard::ByteStream &stream, WorkerState &state)
     }
 }
 
-shard::Message registration_message(const Options &options,
+shard::Message registration_message(const shard::WorkerOptions &options,
                                     std::uint16_t callback_port,
                                     const shard::InferenceEngine &engine)
 {
@@ -412,7 +209,7 @@ shard::Message registration_message(const Options &options,
     return shard::make_worker_registration(callback_port, capabilities);
 }
 
-bool register_with_coordinator(const Options &options,
+bool register_with_coordinator(const shard::WorkerOptions &options,
                                const shard::Message &registration,
                                const shard::TlsContext &tls)
 {
@@ -447,7 +244,7 @@ bool register_with_coordinator(const Options &options,
     return false;
 }
 
-void heartbeat_loop(const Options &options,
+void heartbeat_loop(const shard::WorkerOptions &options,
                     const shard::Message &registration,
                     const shard::TlsContext &tls)
 {
@@ -483,7 +280,7 @@ int main(int argc, char **argv)
 {
     try
     {
-        const Options options = parse_options(argc, argv);
+        const shard::WorkerOptions options = shard::parse_worker_options(argc, argv);
 
         struct sigaction action{};
         action.sa_handler = handle_signal;
@@ -493,10 +290,16 @@ int main(int argc, char **argv)
         sigaction(SIGTERM, &action, nullptr);
 
         std::cout << "[INFO] Loading model " << options.model_path << '\n';
-        shard::InferenceEngine engine(
-            options.model_path, options.context_size, options.threads, options.slots);
+        shard::InferenceEngine engine(options.model_path,
+                                      options.context_size,
+                                      options.threads,
+                                      options.slots,
+                                      options.gpu_layers);
         std::cout << "[INFO] Model loaded (context " << engine.context_size() << ", slots "
-                  << engine.slot_count() << ")\n";
+                  << engine.slot_count() << ", gpu layers "
+                  << (options.gpu_layers < 0 ? std::string("all")
+                                             : std::to_string(options.gpu_layers))
+                  << ")\n";
         shard::TlsContext callback_tls(shard::TlsRole::Server, options.tls);
         shard::TlsContext registration_tls(shard::TlsRole::Client, options.tls);
         shard::UniqueFd listener = shard::create_tcp_listener(options.listen);

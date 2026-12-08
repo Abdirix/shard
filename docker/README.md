@@ -3,7 +3,8 @@
 The compose topology runs one coordinator and two CPU workers on the same
 container network. Workers register the address the coordinator observed, so
 the coordinator connects back over the compose network rather than through a
-published host port.
+published host port. A separate CUDA worker image is available for hosts with
+an NVIDIA GPU.
 
 ## Build and run
 
@@ -42,3 +43,31 @@ SHARD_MODEL_DIR=/srv/models docker compose -f docker/docker-compose.yml up --bui
   ports stay on the compose network.
 - This is still a private-LAN deployment; do not expose the coordinator port to
   the Internet.
+
+## CUDA worker image
+
+`Dockerfile.worker` remains the default CPU image. `Dockerfile.worker.cuda`
+builds the same worker with CUDA offload enabled for Blackwell (`sm_120`).
+
+The host needs an NVIDIA driver and the NVIDIA Container Toolkit. Build once and
+push the image to a registry rather than rebuilding it on every worker:
+
+```bash
+docker build -f docker/Dockerfile.worker.cuda -t shard-worker-cuda .
+docker run --gpus all --network host \
+  -v /srv/models:/models:ro \
+  -v "$PWD/certs:/certs:ro" \
+  shard-worker-cuda \
+  --model /models/model.gguf \
+  --coordinator 192.168.1.10:9000 \
+  --listen 0.0.0.0:9001 \
+  --gpu-layers all \
+  --cert /certs/worker-one.crt \
+  --key /certs/worker-one.key \
+  --ca /certs/ca.crt
+```
+
+`--gpu-layers 0` keeps CPU execution even in the CUDA image. Certificates and
+models stay mounted read-only and are never baked into the image. See the
+[GPU validation checklist](../docs/gpu-validation.md) before publishing GPU
+numbers.

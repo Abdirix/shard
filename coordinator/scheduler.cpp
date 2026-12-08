@@ -72,34 +72,54 @@ HybridResult HybridScheduler::run(const HybridPlan &plan,
     result.outputs.resize(prompts.size());
     result.workers.reserve(prompts.size() * plan.stages.size());
     std::vector<std::exception_ptr> errors(prompts.size());
+    std::atomic_size_t next{0};
+    const std::size_t thread_count = std::min(prompts.size(), std::size_t{8});
     std::vector<std::thread> threads;
-    threads.reserve(prompts.size());
-    for (std::size_t index = 0; index < prompts.size(); ++index)
+    threads.reserve(thread_count);
+    const auto work = [&]
     {
-        threads.emplace_back(
-            [&, index]
+        while (true)
+        {
+            const std::size_t index = next.fetch_add(1);
+            if (index >= prompts.size())
             {
-                try
+                return;
+            }
+            try
+            {
+                std::string input = prompts[index];
+                for (const auto &stage : plan.stages)
                 {
-                    std::string input = prompts[index];
-                    for (const auto &stage : plan.stages)
+                    const std::string &identity = stage.replicas[index % stage.replicas.size()];
+                    const WorkerRecord &worker = find_worker(identity);
+                    if (!worker.has_free_slot())
                     {
-                        const std::string &identity =
-                            stage.replicas[index % stage.replicas.size()];
-                        const WorkerRecord &worker = find_worker(identity);
-                        if (!worker.has_free_slot())
-                        {
-                            throw std::runtime_error("hybrid stage worker is busy: " + identity);
-                        }
-                        input = callback_(worker, input, max_tokens);
+                        throw std::runtime_error("hybrid stage worker is busy: " + identity);
                     }
-                    result.outputs[index] = std::move(input);
+                    input = callback_(worker, input, max_tokens);
                 }
-                catch (...)
-                {
-                    errors[index] = std::current_exception();
-                }
-            });
+                result.outputs[index] = std::move(input);
+            }
+            catch (...)
+            {
+                errors[index] = std::current_exception();
+            }
+        }
+    };
+    try
+    {
+        for (std::size_t index = 0; index < thread_count; ++index)
+        {
+            threads.emplace_back(work);
+        }
+    }
+    catch (...)
+    {
+        for (auto &thread : threads)
+        {
+            thread.join();
+        }
+        throw;
     }
     for (auto &thread : threads)
     {

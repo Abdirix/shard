@@ -89,8 +89,8 @@ stage set whose ranges do not cover the model contiguously.
 29. Submit several `infer` jobs, wait for them to finish, and run `stats`.
     Confirm the totals match and the average queue and runtime values are
     non-negative.
-30. Repeat a sequence of `infer` jobs and confirm the TCP connection pool reuse
-    counter grows without changing the responses.
+30. Run `ctest -R network` and confirm the connection-pool unit test reports a
+    non-zero reuse count. Coordinator-side pooling is a follow-up.
 
 Record the commands, model names, result, latency, and memory use after the
 physical test. Real-model and two-host validation are required before declaring

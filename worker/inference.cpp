@@ -39,8 +39,17 @@ std::size_t complete_utf8_prefix(std::string_view text)
 InferenceEngine::InferenceEngine(std::string model_path,
                                  std::uint32_t context_size,
                                  int threads,
-                                 std::uint32_t slots)
+                                 std::uint32_t slots,
+                                 int gpu_layers)
 {
+    if (gpu_layers < -1)
+    {
+        throw std::invalid_argument("gpu layers must be 0, a positive count, or all");
+    }
+    if (gpu_layers != 0 && !llama_supports_gpu_offload())
+    {
+        throw std::runtime_error("GPU offload requested but this build has no CUDA support");
+    }
     if (slots == 0)
     {
         throw std::invalid_argument("inference slots must be positive");
@@ -50,7 +59,7 @@ InferenceEngine::InferenceEngine(std::string model_path,
     try
     {
         llama_model_params model_params = llama_model_default_params();
-        model_params.n_gpu_layers = 0;
+        model_params.n_gpu_layers = gpu_layers;
         model_ = llama_model_load_from_file(model_path.c_str(), model_params);
         if (model_ == nullptr)
         {

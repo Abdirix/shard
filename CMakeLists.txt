@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(SHARD_BUILD_WORKER "Build the llama.cpp-backed inference worker" ON)
 option(SHARD_BUILD_TESTS "Build Shard tests" ON)
+option(SHARD_ENABLE_CUDA "Build the worker with CUDA offload" OFF)
+set(SHARD_CUDA_ARCHITECTURES "120" CACHE STRING
+    "CUDA architectures for the worker (Blackwell is 120)")
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -38,6 +41,7 @@ install(PROGRAMS scripts/generate-dev-certs.sh
     RENAME shard-generate-dev-certs)
 install(FILES README.md LICENSE DESTINATION share/doc/shard)
 install(FILES docs/validation.md DESTINATION share/doc/shard/docs)
+install(FILES docs/gpu-validation.md DESTINATION share/doc/shard/docs)
 
 if(SHARD_BUILD_WORKER)
     set(LLAMA_CPP_SOURCE "$ENV{LLAMA_CPP_SOURCE}" CACHE PATH
@@ -58,10 +62,19 @@ if(SHARD_BUILD_WORKER)
     set(LLAMA_BUILD_UI OFF CACHE BOOL "" FORCE)
     set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    if(SHARD_ENABLE_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        set(GGML_CUDA ON CACHE BOOL "" FORCE)
+        if(NOT CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES "${SHARD_CUDA_ARCHITECTURES}"
+                CACHE STRING "" FORCE)
+        endif()
+    endif()
     add_subdirectory("${LLAMA_CPP_SOURCE}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
 
     add_executable(shard-worker
         worker/main.cpp
+        worker/options.cpp
         worker/inference.cpp
     )
     target_link_libraries(shard-worker PRIVATE shard_common llama)
@@ -85,6 +98,21 @@ if(SHARD_BUILD_TESTS)
     target_link_libraries(network-tests PRIVATE shard_common)
     target_compile_options(network-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME network COMMAND network-tests)
+
+    add_executable(worker-options-tests tests/worker_options_test.cpp worker/options.cpp)
+    target_link_libraries(worker-options-tests PRIVATE shard_common)
+    target_compile_options(worker-options-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME worker-options COMMAND worker-options-tests)
+
+    if(SHARD_BUILD_WORKER AND NOT SHARD_ENABLE_CUDA)
+        add_executable(inference-guard-tests
+            tests/inference_guard_test.cpp
+            worker/inference.cpp)
+        target_link_libraries(inference-guard-tests PRIVATE shard_common llama)
+        target_compile_options(inference-guard-tests PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME inference-guard COMMAND inference-guard-tests)
+        set_tests_properties(inference-guard PROPERTIES TIMEOUT 10)
+    endif()
 
     add_executable(registry-tests tests/registry_test.cpp)
     target_link_libraries(registry-tests PRIVATE shard_coordinator)
@@ -113,6 +141,6 @@ if(SHARD_BUILD_TESTS)
         COMMAND registration-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
     set_tests_properties(registration PROPERTIES FIXTURES_REQUIRED tls_certificates)
 
-    set_tests_properties(protocol partition network registry scheduler tls-certificates tls registration
+    set_tests_properties(protocol partition network worker-options registry scheduler tls-certificates tls registration
         PROPERTIES TIMEOUT 10)
 endif()

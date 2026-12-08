@@ -12,12 +12,24 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <utility>
 
 namespace shard
 {
 namespace
 {
+
+[[nodiscard]] int duplicate_fd(int fd)
+{
+    const int copy = ::dup(fd);
+    if (copy < 0)
+    {
+        throw std::runtime_error(std::string("could not duplicate socket: ") +
+                                 std::strerror(errno));
+    }
+    return copy;
+}
 
 [[nodiscard]] std::string openssl_error()
 {
@@ -171,14 +183,17 @@ TlsStream TlsContext::connect(int fd, std::string_view expected_peer) const
     {
         throw std::logic_error("server TLS context cannot initiate a connection");
     }
+    const int owned_fd = duplicate_fd(fd);
     SSL *ssl = SSL_new(context_);
     if (ssl == nullptr)
     {
+        ::close(owned_fd);
         throw std::runtime_error("could not create TLS connection: " + openssl_error());
     }
-    if (SSL_set_fd(ssl, fd) != 1)
+    if (SSL_set_fd(ssl, owned_fd) != 1)
     {
         SSL_free(ssl);
+        ::close(owned_fd);
         throw std::runtime_error("could not attach TLS to socket: " + openssl_error());
     }
     try
@@ -188,9 +203,10 @@ TlsStream TlsContext::connect(int fd, std::string_view expected_peer) const
     catch (...)
     {
         SSL_free(ssl);
+        ::close(owned_fd);
         throw;
     }
-    TlsStream stream(ssl);
+    TlsStream stream(ssl, owned_fd);
     if (!expected_peer.empty())
     {
         stream.verify_peer_identity(expected_peer);
@@ -204,24 +220,28 @@ TlsStream TlsContext::accept(int fd) const
     {
         throw std::logic_error("client TLS context cannot accept a connection");
     }
+    const int owned_fd = duplicate_fd(fd);
     SSL *ssl = SSL_new(context_);
     if (ssl == nullptr)
     {
+        ::close(owned_fd);
         throw std::runtime_error("could not create TLS connection: " + openssl_error());
     }
-    if (SSL_set_fd(ssl, fd) != 1)
+    if (SSL_set_fd(ssl, owned_fd) != 1)
     {
         SSL_free(ssl);
+        ::close(owned_fd);
         throw std::runtime_error("could not attach TLS to socket: " + openssl_error());
     }
     try
     {
         perform_handshake(ssl, true);
-        return TlsStream(ssl);
+        return TlsStream(ssl, owned_fd);
     }
     catch (...)
     {
         SSL_free(ssl);
+        ::close(owned_fd);
         throw;
     }
 }
@@ -229,9 +249,14 @@ TlsStream TlsContext::accept(int fd) const
 TlsStream::~TlsStream()
 {
     SSL_free(ssl_);
+    if (fd_ >= 0)
+    {
+        ::close(fd_);
+    }
 }
 
-TlsStream::TlsStream(TlsStream &&other) noexcept : ssl_(std::exchange(other.ssl_, nullptr))
+TlsStream::TlsStream(TlsStream &&other) noexcept
+    : ssl_(std::exchange(other.ssl_, nullptr)), fd_(std::exchange(other.fd_, -1))
 {
 }
 
@@ -240,7 +265,12 @@ TlsStream &TlsStream::operator=(TlsStream &&other) noexcept
     if (this != &other)
     {
         SSL_free(ssl_);
+        if (fd_ >= 0)
+        {
+            ::close(fd_);
+        }
         ssl_ = std::exchange(other.ssl_, nullptr);
+        fd_ = std::exchange(other.fd_, -1);
     }
     return *this;
 }

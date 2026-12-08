@@ -47,7 +47,7 @@ private:
 class TlsStream final : public ByteStream
 {
 public:
-    explicit TlsStream(SSL *ssl) noexcept : ssl_(ssl)
+    explicit TlsStream(SSL *ssl, int owned_fd) noexcept : ssl_(ssl), fd_(owned_fd)
     {
     }
     ~TlsStream();
@@ -67,6 +67,7 @@ public:
 
 private:
     SSL *ssl_ = nullptr;
+    int fd_ = -1;
 };
 
 } // namespace shard

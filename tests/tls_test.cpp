@@ -2,6 +2,7 @@
 #include "common/tls.hpp"
 
 #include <exception>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -112,6 +113,51 @@ void test_mutual_tls_round_trip()
     CHECK(client_identity == "worker-one");
 }
 
+void test_stream_owns_duplicated_socket()
+{
+    SocketPair sockets;
+    shard::TlsContext server(shard::TlsRole::Server, credentials("shard-coordinator"));
+    shard::TlsContext client(shard::TlsRole::Client, credentials("worker-one"));
+    std::promise<void> accepted;
+    std::exception_ptr server_error;
+    std::string server_reply;
+    std::thread server_thread(
+        [&]
+        {
+            try
+            {
+                shard::TlsStream stream = server.accept(sockets.value[0]);
+                accepted.set_value();
+                const shard::Message request = shard::receive_message(stream);
+                shard::send_message(
+                    stream,
+                    shard::make_text_message(shard::MessageType::InferResponse,
+                                             shard::parse_infer_request(request).prompt));
+            }
+            catch (...)
+            {
+                server_error = std::current_exception();
+                accepted.set_value();
+            }
+        });
+
+    shard::TlsStream stream = client.connect(sockets.value[1], "shard-coordinator");
+    accepted.get_future().wait();
+    // The caller's descriptors can close now; each TlsStream owns a duplicate.
+    ::close(sockets.value[0]);
+    sockets.value[0] = -1;
+    ::close(sockets.value[1]);
+    sockets.value[1] = -1;
+    shard::send_message(stream, shard::make_infer_request("survives close", 4));
+    server_reply = shard::parse_text_message(shard::receive_message(stream));
+    server_thread.join();
+    if (server_error)
+    {
+        std::rethrow_exception(server_error);
+    }
+    CHECK(server_reply == "survives close");
+}
+
 void test_untrusted_client_rejected()
 {
     SocketPair sockets;
@@ -194,6 +240,7 @@ int main(int argc, char **argv)
     try
     {
         test_mutual_tls_round_trip();
+        test_stream_owns_duplicated_socket();
         test_untrusted_client_rejected();
         test_missing_client_certificate_rejected();
         test_fingerprint_mismatch_rejected();

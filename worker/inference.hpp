@@ -35,10 +35,13 @@ class InferenceEngine
 public:
     // slots controls how many requests can decode concurrently. Each slot owns
     // its own llama.cpp context and KV cache; the model weights are shared.
+    // gpu_layers is 0 for CPU-only execution, a positive layer count, or a
+    // negative value (from --gpu-layers all) to offload every layer.
     InferenceEngine(std::string model_path,
                     std::uint32_t context_size,
                     int threads,
-                    std::uint32_t slots = 1);
+                    std::uint32_t slots = 1,
+                    int gpu_layers = 0);
     ~InferenceEngine();
 
     InferenceEngine(const InferenceEngine &) = delete;
