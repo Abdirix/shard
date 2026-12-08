@@ -57,6 +57,21 @@ struct WorkerQuery
 // Age of a registry record at the time of the call.
 [[nodiscard]] std::chrono::seconds worker_age(const WorkerRecord &worker);
 
+// One pipeline stage and its interchangeable replicas. The first replica is
+// the active one; the rest can be promoted after a failure.
+struct PipelineStage
+{
+    LayerRange layers;
+    std::vector<WorkerRecord> replicas;
+    std::uint64_t model_hash = 0;
+};
+
+struct PipelineTopology
+{
+    std::uint32_t total_layers = 0;
+    std::vector<PipelineStage> stages;
+};
+
 enum class RegistrationResult
 {
     Added,
@@ -81,6 +96,12 @@ public:
     // ranges do not form one contiguous, complete model.
     [[nodiscard]] PartitionPlan partition_plan(std::uint32_t total_layers,
                                                std::string_view model = {}) const;
+    // Builds the real pipeline topology, grouping workers that advertise the
+    // same layer range into active/standby replicas.
+    [[nodiscard]] PipelineTopology
+    pipeline_topology(std::uint32_t total_layers,
+                      std::string_view model = {},
+                      std::uint64_t required_model_hash = 0) const;
     // Number of jobs currently holding a slot on any worker.
     [[nodiscard]] std::size_t active_job_count() const;
     void release_worker(std::string_view identity, std::string_view fingerprint);

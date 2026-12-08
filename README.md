@@ -26,6 +26,9 @@ to an NVIDIA GPU.
 - Partition plans carry a revision. When a stage fails, the coordinator removes
   it, re-splits the remaining workers, increments the revision, and replays the
   prompt on the new topology.
+- The prototype `pipeline` command runs real hidden-state stages: each worker
+  executes only its layer range, and activations cross the network. `partition`
+  remains a text-based topology simulation.
 - Workers keep bounded KV checkpoint metadata and answer `CACHE_CHECKPOINT` and
   `RESUME_REQUEST` frames.
 - Hybrid plans combine pipeline stages with interchangeable replicas;
@@ -154,5 +157,63 @@ docker run --gpus all --network host \
 GPU execution is validated separately. All automated tests and the current
 benchmark workflow run on CPU; see [docs/gpu-validation.md](docs/gpu-validation.md)
 for the manual GPU checklist.
+
+## Layer pipelining (prototype)
+
+`pipeline` runs real layer pipelining. Each worker loads only its own layer
+range, the first stage tokenizes, intermediate stages exchange hidden states,
+and the last stage samples. `partition` remains the older text-based simulation.
+
+The build applies `patches/llama-pipeline.patch` to a writable copy of the
+configured llama.cpp tree automatically:
+
+```bash
+export LLAMA_CPP_SOURCE=/path/to/pinned/llama.cpp
+cmake -S . -B build-pipeline -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_CPP_SOURCE="$LLAMA_CPP_SOURCE"
+cmake --build build-pipeline --target shard-worker
+```
+
+Start workers with explicit layer ranges:
+
+```bash
+# stage 0: layers 0-10 of a 22-layer model
+./build-pipeline/shard-worker --model model.gguf \
+  --model-layers 22 --layers 0-10 \
+  --listen 0.0.0.0:9001 --coordinator 192.168.1.10:9000 \
+  --cert certs/worker-one.crt --key certs/worker-one.key --ca certs/ca.crt
+
+# stage 1: layers 11-21
+./build-pipeline/shard-worker --model model.gguf \
+  --model-layers 22 --layers 11-21 \
+  --listen 0.0.0.0:9002 --coordinator 192.168.1.10:9000 \
+  --cert certs/worker-two.crt --key certs/worker-two.key --ca certs/ca.crt
+```
+
+Then run:
+
+```
+topology 22
+pipeline 22 8 The capital of France is
+pipeline-batch 2 22 8 The capital of France is;The capital of Germany is
+```
+
+`pipeline-batch` runs concurrent requests so stages overlap. A single request
+cannot overlap tokens: token `t+1` needs the token sampled after token `t`
+crosses the last stage.
+
+Workers with the same layer range are treated as active/standby replicas. The
+coordinator checkpoints KV state every second token. If a stage fails, it
+promotes a standby, restores the checkpoint, and replays at most one token;
+replayed tokens are not emitted again. If restore fails it falls back to
+prompt-prefix replay. See
+[docs/fault-tolerance.md](docs/fault-tolerance.md) for the recovery model and
+[docs/pipeline-validation.md](docs/pipeline-validation.md) for measured
+correctness and memory results.
+
+Current limits: Llama-family models only, float32 activations, a coordinator
+relay between stages, and global tensors such as the token embedding still load
+on every stage. Multi-host validation is pending.
 
 See [docs/validation.md](docs/validation.md) for the two-machine validation test.

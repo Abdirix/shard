@@ -13,6 +13,7 @@ RUN apt-get update \
         git \
         libssl-dev \
         ninja-build \
+        patch \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp /opt/llama.cpp \
@@ -24,6 +25,7 @@ COPY CMakeLists.txt LICENSE README.md ./
 COPY common ./common
 COPY coordinator ./coordinator
 COPY docs ./docs
+COPY patches ./patches
 COPY scripts ./scripts
 COPY tests ./tests
 COPY worker ./worker

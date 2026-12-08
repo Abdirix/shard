@@ -27,6 +27,7 @@
             ./common
             ./coordinator
             ./docs
+            ./patches
             ./scripts
             ./tests
             ./worker
@@ -37,6 +38,7 @@
           cmake
           ninja
           pkg-config
+          patch
           openssl
           makeWrapper
         ];

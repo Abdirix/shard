@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -14,7 +15,9 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -269,8 +272,13 @@ void print_help()
     std::cout << "Commands:\n"
                  "  workers                 List registered workers\n"
                  "  plan LAYERS [MODEL]     Show the partition plan for a model\n"
+                 "  topology LAYERS [MODEL] Show pipeline stages and standbys\n"
                  "  partition LAYERS MAX_TOKENS PROMPT\n"
-                 "                          Run a prompt through pipeline stages\n"
+                 "                          Run a prompt through simulated stages\n"
+                 "  pipeline LAYERS MAX_TOKENS PROMPT\n"
+                 "                          Run real hidden-state layer stages\n"
+                 "  pipeline-batch COUNT LAYERS MAX_TOKENS PROMPT[;PROMPT...]\n"
+                 "                          Run concurrent pipeline requests\n"
                  "  hybrid LAYERS REPLICAS MAX_TOKENS PROMPT[;PROMPT...]\n"
                  "                          Run prompts across hybrid replicas\n"
                  "  stats                   Show job latency and status totals\n"
@@ -333,6 +341,44 @@ void show_partition_plan(std::string_view arguments, const shard::WorkerRegistry
     std::cout << shard::format_partition_plan(plan) << '\n';
 }
 
+void show_pipeline_topology(std::string_view arguments,
+                            const shard::WorkerRegistry &registry)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string layer_text;
+    input >> layer_text;
+    std::string model;
+    std::getline(input >> std::ws, model);
+    if (layer_text.empty())
+    {
+        throw std::invalid_argument("usage: topology LAYERS [MODEL]");
+    }
+    const unsigned long parsed = parse_number(layer_text, "layers");
+    if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layers must be a positive 32-bit value");
+    }
+    const shard::PipelineTopology topology =
+        registry.pipeline_topology(static_cast<std::uint32_t>(parsed), model);
+    std::cout << topology.stages.size() << " stages, "
+              << topology.total_layers << " layers\n";
+    for (std::size_t index = 0; index < topology.stages.size(); ++index)
+    {
+        const auto &stage = topology.stages[index];
+        std::cout << "  stage " << index << " layers " << stage.layers.first << '-'
+                  << stage.layers.last << "  active " << stage.replicas.front().identity;
+        if (stage.replicas.size() > 1)
+        {
+            std::cout << "  standby";
+            for (std::size_t replica = 1; replica < stage.replicas.size(); ++replica)
+            {
+                std::cout << ' ' << stage.replicas[replica].identity;
+            }
+        }
+        std::cout << '\n';
+    }
+}
+
 void run_partition(std::string_view arguments, shard::PipelineScheduler &pipeline,
                    const shard::WorkerRegistry &registry)
 {
@@ -374,6 +420,729 @@ void run_partition(std::string_view arguments, shard::PipelineScheduler &pipelin
         }
     }
     std::cout << "\nPipeline response:\n" << result.text << '\n';
+}
+
+shard::Message receive_pipeline_message(shard::ByteStream &stream)
+{
+    shard::Message message = shard::receive_message(stream);
+    if (message.type == shard::MessageType::Error)
+    {
+        throw std::runtime_error(shard::parse_text_message(message));
+    }
+    return message;
+}
+
+// Identifies the stage whose connection failed so the session can promote a
+// standby replica.
+struct PipelineStageError : std::runtime_error
+{
+    PipelineStageError(std::size_t index, std::string message)
+        : std::runtime_error(std::move(message)), stage(index)
+    {
+    }
+    std::size_t stage;
+};
+
+// KV state and the generated token that is not represented by that state yet.
+struct PipelineSnapshot
+{
+    std::uint32_t id = 0;
+    std::uint32_t replay_index = 0;
+    std::uint32_t position = 0;
+    std::vector<std::vector<std::uint8_t>> states;
+};
+
+PipelineSnapshot capture_checkpoint(
+    const std::vector<std::unique_ptr<shard::TlsStream>> &streams,
+    std::uint32_t request_id,
+    std::uint32_t checkpoint_id,
+    std::uint32_t replay_index)
+{
+    PipelineSnapshot snapshot;
+    snapshot.id = checkpoint_id;
+    snapshot.replay_index = replay_index;
+    snapshot.states.resize(streams.size());
+    for (std::size_t stage = 0; stage < streams.size(); ++stage)
+    {
+        try
+        {
+            shard::send_message(
+                *streams[stage],
+                shard::make_pipeline_checkpoint({request_id, checkpoint_id}));
+        }
+        catch (const std::exception &error)
+        {
+            throw PipelineStageError(stage, error.what());
+        }
+        std::vector<std::uint8_t> state;
+        std::uint32_t position = 0;
+        std::uint32_t total_size = 0;
+        while (true)
+        {
+            shard::Message response;
+            try
+            {
+                response = receive_pipeline_message(*streams[stage]);
+            }
+            catch (const std::exception &error)
+            {
+                throw PipelineStageError(stage, error.what());
+            }
+            try
+            {
+                const shard::PipelineState frame =
+                    shard::parse_pipeline_state(response);
+                if (frame.request_id != request_id ||
+                    frame.checkpoint_id != checkpoint_id ||
+                    frame.offset != state.size())
+                {
+                    throw std::runtime_error("pipeline checkpoint frame mismatch");
+                }
+                if (state.empty())
+                {
+                    position = frame.position;
+                }
+                else if (frame.position != position)
+                {
+                    throw std::runtime_error("pipeline checkpoint position changed");
+                }
+                state.insert(state.end(), frame.data.begin(), frame.data.end());
+                total_size = frame.total_size;
+                if (frame.final)
+                {
+                    break;
+                }
+            }
+            catch (const std::exception &error)
+            {
+                throw PipelineStageError(stage, error.what());
+            }
+        }
+        if (state.size() != total_size)
+        {
+            throw PipelineStageError(stage, "pipeline checkpoint is incomplete");
+        }
+        if (stage > 0 && position != snapshot.position)
+        {
+            throw PipelineStageError(stage, "pipeline checkpoint positions differ");
+        }
+        snapshot.position = position;
+        snapshot.states[stage] = std::move(state);
+    }
+    return snapshot;
+}
+
+void restore_checkpoint(const std::vector<std::unique_ptr<shard::TlsStream>> &streams,
+                        std::uint32_t request_id,
+                        const PipelineSnapshot &snapshot)
+{
+    for (std::size_t stage = 0; stage < streams.size(); ++stage)
+    {
+        try
+        {
+            shard::send_message(*streams[stage],
+                                shard::make_pipeline_restore_prepare(request_id));
+            const shard::Message response = receive_pipeline_message(*streams[stage]);
+            if (response.type != shard::MessageType::PipelineReady ||
+                shard::parse_pipeline_ready(response) != request_id)
+            {
+                throw std::runtime_error("stage did not prepare for restore");
+            }
+        }
+        catch (const std::exception &error)
+        {
+            throw PipelineStageError(stage, error.what());
+        }
+    }
+    for (std::size_t stage = 0; stage < streams.size(); ++stage)
+    {
+        const std::vector<std::uint8_t> &state = snapshot.states[stage];
+        for (std::size_t offset = 0; offset < state.size(); offset += 256 * 1024)
+        {
+            const std::size_t count = std::min<std::size_t>(256 * 1024, state.size() - offset);
+            shard::PipelineState frame;
+            frame.request_id = request_id;
+            frame.checkpoint_id = snapshot.id;
+            frame.position = snapshot.position;
+            frame.total_size = static_cast<std::uint32_t>(state.size());
+            frame.offset = static_cast<std::uint32_t>(offset);
+            frame.final = offset + count == state.size();
+            frame.data.assign(state.begin() + offset, state.begin() + offset + count);
+            try
+            {
+                shard::send_message(*streams[stage],
+                                    shard::make_pipeline_restore(frame));
+                if (frame.final)
+                {
+                    const shard::Message response =
+                        receive_pipeline_message(*streams[stage]);
+                    if (response.type != shard::MessageType::PipelineReady ||
+                        shard::parse_pipeline_ready(response) != request_id)
+                    {
+                        throw std::runtime_error("stage did not restore state");
+                    }
+                }
+            }
+            catch (const std::exception &error)
+            {
+                throw PipelineStageError(stage, error.what());
+            }
+        }
+    }
+}
+
+std::optional<shard::PipelineOutput> forward_pipeline_activation(
+    const std::vector<std::unique_ptr<shard::TlsStream>> &streams,
+    std::size_t stage,
+    const shard::PipelineActivation &activation)
+{
+    if (stage >= streams.size())
+    {
+        throw std::runtime_error("pipeline activation has no destination stage");
+    }
+    try
+    {
+        shard::send_message(*streams[stage], shard::make_pipeline_activation(activation));
+    }
+    catch (const std::exception &error)
+    {
+        throw PipelineStageError(stage, error.what());
+    }
+    shard::Message response;
+    try
+    {
+        response = receive_pipeline_message(*streams[stage]);
+    }
+    catch (const std::exception &error)
+    {
+        throw PipelineStageError(stage, error.what());
+    }
+    const bool last_stage = stage + 1 == streams.size();
+    try
+    {
+        if (response.type == shard::MessageType::PipelineActivation)
+        {
+            if (last_stage)
+            {
+                throw std::runtime_error("last pipeline stage returned hidden states");
+            }
+            return forward_pipeline_activation(
+                streams, stage + 1, shard::parse_pipeline_activation(response));
+        }
+        if (response.type == shard::MessageType::PipelineOutput)
+        {
+            if (!last_stage)
+            {
+                throw std::runtime_error("non-last pipeline stage returned text");
+            }
+            return shard::parse_pipeline_output(response);
+        }
+        if (response.type == shard::MessageType::PipelineReady)
+        {
+            if (!last_stage)
+            {
+                throw std::runtime_error("pipeline stage acknowledged without hidden states");
+            }
+            (void)shard::parse_pipeline_ready(response);
+            return std::nullopt;
+        }
+        throw std::runtime_error("unexpected pipeline stage response");
+    }
+    catch (const PipelineStageError &)
+    {
+        throw;
+    }
+    catch (const std::exception &error)
+    {
+        throw PipelineStageError(stage, error.what());
+    }
+}
+
+std::string execute_pipeline(std::string_view prompt,
+                             std::uint32_t layers,
+                             std::uint32_t tokens,
+                             const shard::WorkerRegistry &registry,
+                             const shard::TlsContext &tls,
+                             const Options &options,
+                             std::uint32_t request_id)
+{
+    const shard::PipelineTopology topology = registry.pipeline_topology(layers);
+    if (topology.stages.empty())
+    {
+        throw std::runtime_error("pipeline requires at least one stage");
+    }
+    std::vector<std::size_t> active(topology.stages.size(), 0);
+    std::size_t max_attempts = 2;
+    for (const auto &stage : topology.stages)
+    {
+        max_attempts += stage.replicas.size() - 1;
+    }
+
+    std::string result;
+    std::vector<std::int32_t> generated;
+    std::optional<PipelineSnapshot> checkpoint;
+    std::uint32_t next_checkpoint = 1;
+    bool restore_attempted = false;
+
+    const auto handle_output = [&](const shard::PipelineOutput &output)
+    {
+        if (output.request_id != request_id)
+        {
+            throw std::runtime_error("pipeline output request id mismatch");
+        }
+        if (!output.text.empty())
+        {
+            result += output.text;
+        }
+        if (output.token >= 0)
+        {
+            generated.push_back(output.token);
+        }
+        return output.final || output.cancelled || generated.size() >= tokens;
+    };
+
+    const auto maybe_checkpoint =
+        [&](const std::vector<std::unique_ptr<shard::TlsStream>> &streams)
+    {
+        // Keep the last token outside the state so restore has one token to
+        // replay. Checkpoint every other token to bound the cost.
+        if (streams.size() < 2 || generated.empty() || generated.size() % 2 != 0)
+        {
+            return;
+        }
+        try
+        {
+            checkpoint = capture_checkpoint(
+                streams, request_id, next_checkpoint++, generated.size() - 1);
+        }
+        catch (const PipelineStageError &)
+        {
+            throw;
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[WARN] checkpoint failed: " << error.what() << '\n';
+        }
+    };
+
+    for (std::size_t attempt = 0; attempt < max_attempts; ++attempt)
+    {
+        const bool use_restore =
+            checkpoint.has_value() && !restore_attempted && topology.stages.size() > 1;
+        std::cerr << "[INFO] pipeline attempt " << attempt + 1
+                  << (use_restore ? " restoring checkpoint" : " replaying prefix")
+                  << " (" << generated.size() << " tokens)\n";
+
+        std::vector<std::unique_ptr<shard::TlsStream>> streams;
+        streams.reserve(topology.stages.size());
+        try
+        {
+            for (std::size_t stage = 0; stage < topology.stages.size(); ++stage)
+            {
+                const shard::WorkerRecord &worker =
+                    topology.stages[stage].replicas[active[stage]];
+                try
+                {
+                    streams.push_back(std::make_unique<shard::TlsStream>(
+                        connect_worker(worker,
+                                       tls,
+                                       options.connect_timeout_seconds,
+                                       options.timeout_seconds)));
+                }
+                catch (const std::exception &error)
+                {
+                    throw PipelineStageError(stage, error.what());
+                }
+            }
+
+            std::optional<shard::PipelineOutput> output;
+            bool done = false;
+
+            if (use_restore)
+            {
+                restore_checkpoint(streams, request_id, *checkpoint);
+                for (std::size_t index = checkpoint->replay_index;
+                     index < generated.size();
+                     ++index)
+                {
+                    try
+                    {
+                        shard::send_message(
+                            *streams[0],
+                            shard::make_pipeline_token({request_id, generated[index]}));
+                        const shard::Message response =
+                            receive_pipeline_message(*streams[0]);
+                        if (response.type != shard::MessageType::PipelineActivation)
+                        {
+                            throw std::runtime_error(
+                                "first stage returned text during replay");
+                        }
+                        output = forward_pipeline_activation(
+                            streams, 1, shard::parse_pipeline_activation(response));
+                    }
+                    catch (const PipelineStageError &)
+                    {
+                        throw;
+                    }
+                    catch (const std::exception &error)
+                    {
+                        throw PipelineStageError(0, error.what());
+                    }
+                    if (index + 1 == generated.size())
+                    {
+                        if (!output)
+                        {
+                            throw PipelineStageError(0, "replay did not return a token");
+                        }
+                        done = handle_output(*output);
+                        if (done)
+                        {
+                            return result;
+                        }
+                        maybe_checkpoint(streams);
+                    }
+                }
+                if (!output)
+                {
+                    throw PipelineStageError(0, "restore produced no output");
+                }
+            }
+            else
+            {
+                for (std::size_t stage = 0; stage < topology.stages.size(); ++stage)
+                {
+                    const std::string stage_prompt =
+                        stage == 0 ? std::string(prompt) : std::string();
+                    const std::vector<std::int32_t> prefix =
+                        stage == 0 ? generated : std::vector<std::int32_t>{};
+                    try
+                    {
+                        shard::send_message(
+                            *streams[stage],
+                            shard::make_pipeline_setup(
+                                {request_id, tokens, stage_prompt, prefix}));
+                    }
+                    catch (const std::exception &error)
+                    {
+                        throw PipelineStageError(stage, error.what());
+                    }
+                }
+
+                if (streams.size() == 1)
+                {
+                    shard::Message first;
+                    try
+                    {
+                        first = receive_pipeline_message(*streams[0]);
+                    }
+                    catch (const std::exception &error)
+                    {
+                        throw PipelineStageError(0, error.what());
+                    }
+                    if (first.type != shard::MessageType::PipelineOutput)
+                    {
+                        throw PipelineStageError(
+                            0, "single-stage pipeline did not return text");
+                    }
+                    shard::PipelineOutput single = shard::parse_pipeline_output(first);
+                    bool single_done = handle_output(single);
+                    while (!single_done)
+                    {
+                        try
+                        {
+                            shard::send_message(
+                                *streams[0],
+                                shard::make_pipeline_token({request_id, single.token}));
+                            const shard::Message next =
+                                receive_pipeline_message(*streams[0]);
+                            if (next.type != shard::MessageType::PipelineOutput)
+                            {
+                                throw std::runtime_error(
+                                    "single-stage pipeline returned hidden states");
+                            }
+                            single = shard::parse_pipeline_output(next);
+                        }
+                        catch (const std::exception &error)
+                        {
+                            throw PipelineStageError(0, error.what());
+                        }
+                        single_done = handle_output(single);
+                    }
+                    return result;
+                }
+
+                for (std::size_t stage = 1; stage < streams.size(); ++stage)
+                {
+                    shard::Message response;
+                    try
+                    {
+                        response = receive_pipeline_message(*streams[stage]);
+                    }
+                    catch (const std::exception &error)
+                    {
+                        throw PipelineStageError(stage, error.what());
+                    }
+                    if (response.type != shard::MessageType::PipelineReady ||
+                        shard::parse_pipeline_ready(response) != request_id)
+                    {
+                        throw PipelineStageError(stage, "stage did not acknowledge setup");
+                    }
+                }
+
+                shard::Message first;
+                try
+                {
+                    first = receive_pipeline_message(*streams[0]);
+                }
+                catch (const std::exception &error)
+                {
+                    throw PipelineStageError(0, error.what());
+                }
+                if (first.type != shard::MessageType::PipelineActivation)
+                {
+                    throw PipelineStageError(
+                        0, "first stage did not return hidden states");
+                }
+                shard::PipelineActivation activation =
+                    shard::parse_pipeline_activation(first);
+                while (true)
+                {
+                    output = forward_pipeline_activation(streams, 1, activation);
+                    if (activation.final_chunk)
+                    {
+                        if (!output)
+                        {
+                            throw PipelineStageError(0, "no token after prefill");
+                        }
+                        break;
+                    }
+                    if (output)
+                    {
+                        throw PipelineStageError(
+                            0, "token returned before prefill finished");
+                    }
+                    try
+                    {
+                        activation = shard::parse_pipeline_activation(
+                            receive_pipeline_message(*streams[0]));
+                    }
+                    catch (const std::exception &error)
+                    {
+                        throw PipelineStageError(0, error.what());
+                    }
+                }
+                done = handle_output(*output);
+                if (done)
+                {
+                    return result;
+                }
+                maybe_checkpoint(streams);
+            }
+
+            while (!done)
+            {
+                try
+                {
+                    shard::send_message(
+                        *streams[0],
+                        shard::make_pipeline_token({request_id, output->token}));
+                    const shard::Message response = receive_pipeline_message(*streams[0]);
+                    if (response.type != shard::MessageType::PipelineActivation)
+                    {
+                        throw std::runtime_error(
+                            "first stage returned text during decode");
+                    }
+                    output = forward_pipeline_activation(
+                        streams, 1, shard::parse_pipeline_activation(response));
+                }
+                catch (const PipelineStageError &)
+                {
+                    throw;
+                }
+                catch (const std::exception &error)
+                {
+                    throw PipelineStageError(0, error.what());
+                }
+                if (!output)
+                {
+                    throw PipelineStageError(0, "decode did not return a token");
+                }
+                done = handle_output(*output);
+                if (!done)
+                {
+                    maybe_checkpoint(streams);
+                }
+            }
+            return result;
+        }
+        catch (const PipelineStageError &error)
+        {
+            if (use_restore)
+            {
+                restore_attempted = true;
+                checkpoint.reset();
+            }
+            const bool has_standby =
+                error.stage < topology.stages.size() &&
+                active[error.stage] + 1 < topology.stages[error.stage].replicas.size();
+            if (!has_standby || attempt + 1 >= max_attempts)
+            {
+                throw std::runtime_error("pipeline stage " + std::to_string(error.stage) +
+                                         " failed with no standby: " + error.what());
+            }
+            ++active[error.stage];
+            std::cerr << "[WARN] pipeline stage " << error.stage << " failed: "
+                      << error.what() << "; promoting "
+                      << topology.stages[error.stage].replicas[active[error.stage]].identity
+                      << '\n';
+        }
+    }
+    throw std::runtime_error("pipeline recovery attempts exhausted");
+}
+
+void run_pipeline(std::string_view arguments,
+                  const shard::WorkerRegistry &registry,
+                  const shard::TlsContext &tls,
+                  const Options &options)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string layer_text;
+    std::string token_text;
+    input >> layer_text >> token_text;
+    std::string prompt;
+    std::getline(input >> std::ws, prompt);
+    if (layer_text.empty() || token_text.empty() || prompt.empty())
+    {
+        throw std::invalid_argument("usage: pipeline LAYERS MAX_TOKENS PROMPT");
+    }
+    const unsigned long layers = parse_number(layer_text, "layers");
+    const unsigned long tokens = parse_number(token_text, "max tokens");
+    if (layers == 0 || layers > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layers must be a positive 32-bit value");
+    }
+    if (tokens == 0 || tokens > shard::kMaxGenerationTokens)
+    {
+        throw std::invalid_argument("max tokens must be between 1 and 256");
+    }
+    const std::string result = execute_pipeline(prompt,
+                                                static_cast<std::uint32_t>(layers),
+                                                static_cast<std::uint32_t>(tokens),
+                                                registry,
+                                                tls,
+                                                options,
+                                                1);
+    std::cout << result << '\n';
+}
+
+void run_pipeline_batch(std::string_view arguments,
+                        const shard::WorkerRegistry &registry,
+                        const shard::TlsContext &tls,
+                        const Options &options)
+{
+    std::istringstream input{std::string(arguments)};
+    std::string count_text;
+    std::string layer_text;
+    std::string token_text;
+    input >> count_text >> layer_text >> token_text;
+    std::string prompt_line;
+    std::getline(input >> std::ws, prompt_line);
+    if (count_text.empty() || layer_text.empty() || token_text.empty() || prompt_line.empty())
+    {
+        throw std::invalid_argument(
+            "usage: pipeline-batch COUNT LAYERS MAX_TOKENS PROMPT[;PROMPT...]");
+    }
+    const unsigned long count = parse_number(count_text, "count");
+    const unsigned long layers = parse_number(layer_text, "layers");
+    const unsigned long tokens = parse_number(token_text, "max tokens");
+    if (count == 0 || count > 8)
+    {
+        throw std::invalid_argument("pipeline batch count must be between 1 and 8");
+    }
+    if (layers == 0 || layers > std::numeric_limits<std::uint32_t>::max())
+    {
+        throw std::invalid_argument("layers must be a positive 32-bit value");
+    }
+    if (tokens == 0 || tokens > shard::kMaxGenerationTokens)
+    {
+        throw std::invalid_argument("max tokens must be between 1 and 256");
+    }
+
+    std::vector<std::string> prompts;
+    std::size_t start = 0;
+    while (start <= prompt_line.size())
+    {
+        const std::size_t separator = prompt_line.find(';', start);
+        std::string prompt = prompt_line.substr(start, separator - start);
+        if (!prompt.empty())
+        {
+            prompts.push_back(std::move(prompt));
+        }
+        if (separator == std::string::npos)
+        {
+            break;
+        }
+        start = separator + 1;
+    }
+    if (prompts.empty())
+    {
+        throw std::invalid_argument("pipeline batch requires at least one prompt");
+    }
+
+    const std::size_t requests = static_cast<std::size_t>(count);
+    std::vector<std::string> results(requests);
+    std::vector<std::exception_ptr> errors(requests);
+    std::vector<double> durations(requests, 0.0);
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<std::thread> threads;
+    threads.reserve(requests);
+    for (std::size_t index = 0; index < requests; ++index)
+    {
+        threads.emplace_back(
+            [&, index]()
+            {
+                try
+                {
+                    const auto request_started = std::chrono::steady_clock::now();
+                    results[index] = execute_pipeline(prompts[index % prompts.size()],
+                                                      static_cast<std::uint32_t>(layers),
+                                                      static_cast<std::uint32_t>(tokens),
+                                                      registry,
+                                                      tls,
+                                                      options,
+                                                      static_cast<std::uint32_t>(1000 + index));
+                    durations[index] =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - request_started)
+                            .count();
+                }
+                catch (...)
+                {
+                    errors[index] = std::current_exception();
+                }
+            });
+    }
+    for (auto &thread : threads)
+    {
+        thread.join();
+    }
+    for (const auto &error : errors)
+    {
+        if (error)
+        {
+            std::rethrow_exception(error);
+        }
+    }
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+            .count();
+    for (std::size_t index = 0; index < results.size(); ++index)
+    {
+        std::cout << "pipeline batch " << index + 1 << " (" << durations[index] << " ms):\n"
+                  << results[index] << '\n';
+    }
+    std::cout << "pipeline batch " << requests << " requests in " << total_ms << " ms ("
+              << (static_cast<double>(requests) * 1000.0 / total_ms) << " req/s)\n";
 }
 
 void show_stats(const shard::InferenceScheduler &scheduler)
@@ -528,7 +1297,9 @@ void list_jobs(const shard::InferenceScheduler &scheduler)
 void run_console(shard::WorkerRegistry &registry,
                  shard::InferenceScheduler &scheduler,
                  shard::PipelineScheduler &pipeline,
-                 shard::HybridScheduler &hybrid)
+                 shard::HybridScheduler &hybrid,
+                 const shard::TlsContext &callback_tls,
+                 const Options &options)
 {
     print_help();
     std::string line;
@@ -561,9 +1332,21 @@ void run_console(shard::WorkerRegistry &registry,
             {
                 show_partition_plan(arguments, registry);
             }
+            else if (command == "topology")
+            {
+                show_pipeline_topology(arguments, registry);
+            }
             else if (command == "partition")
             {
                 run_partition(arguments, pipeline, registry);
+            }
+            else if (command == "pipeline")
+            {
+                run_pipeline(arguments, registry, callback_tls, options);
+            }
+            else if (command == "pipeline-batch")
+            {
+                run_pipeline_batch(arguments, registry, callback_tls, options);
             }
             else if (command == "hybrid")
             {
@@ -603,6 +1386,8 @@ int main(int argc, char **argv)
 {
     try
     {
+        // A dead stage must surface as an I/O error, not terminate the process.
+        std::signal(SIGPIPE, SIG_IGN);
         const Options options = parse_options(argc, argv);
         shard::TlsContext registration_tls(shard::TlsRole::Server, options.tls);
         shard::TlsContext callback_tls(shard::TlsRole::Client, options.tls);
@@ -713,7 +1498,7 @@ int main(int argc, char **argv)
         }
         try
         {
-            run_console(registry, scheduler, pipeline, hybrid);
+            run_console(registry, scheduler, pipeline, hybrid, callback_tls, options);
         }
         catch (...)
         {

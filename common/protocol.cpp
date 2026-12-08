@@ -19,6 +19,8 @@ namespace
 constexpr std::size_t kRegistrationPrefixSize = 14;
 // model layers + first layer + last layer + partition flags
 constexpr std::size_t kPartitionSuffixSize = 13;
+// model hash + pipeline protocol + state format + role
+constexpr std::size_t kPipelineSuffixSize = 11;
 
 [[noreturn]] void throw_io_error(std::string_view operation)
 {
@@ -40,6 +42,16 @@ bool is_known_type(std::uint8_t value)
            value == static_cast<std::uint8_t>(MessageType::CancelRequest) ||
            value == static_cast<std::uint8_t>(MessageType::CacheCheckpoint) ||
            value == static_cast<std::uint8_t>(MessageType::ResumeRequest) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineSetup) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineActivation) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineToken) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineOutput) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineReady) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineCancel) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineCheckpoint) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineState) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineRestore) ||
+           value == static_cast<std::uint8_t>(MessageType::PipelineRestorePrepare) ||
            value == static_cast<std::uint8_t>(MessageType::Error);
 }
 
@@ -288,10 +300,18 @@ Message make_worker_registration(std::uint16_t callback_port,
     const std::uint32_t network_first = htonl(capabilities.first_layer);
     const std::uint32_t network_last = htonl(capabilities.last_layer);
     const std::uint8_t partition_flags = capabilities.partitioning ? 0x01U : 0x00U;
+    const std::uint32_t network_hash_high =
+        htonl(static_cast<std::uint32_t>(capabilities.model_hash >> 32));
+    const std::uint32_t network_hash_low =
+        htonl(static_cast<std::uint32_t>(capabilities.model_hash));
+    if ((capabilities.pipeline_role & ~(kPipelineRoleFirst | kPipelineRoleLast)) != 0)
+    {
+        throw ProtocolError("worker pipeline role contains unknown flags");
+    }
 
     Message message{MessageType::RegisterWorker, {}};
     message.payload.resize(kRegistrationPrefixSize + capabilities.model.size() +
-                           kPartitionSuffixSize);
+                           kPartitionSuffixSize + kPipelineSuffixSize);
     std::uint8_t *cursor = message.payload.data();
     std::memcpy(cursor, &network_port, sizeof(network_port));
     cursor += sizeof(network_port);
@@ -317,6 +337,13 @@ Message make_worker_registration(std::uint16_t callback_port,
     std::memcpy(cursor, &network_last, sizeof(network_last));
     cursor += sizeof(network_last);
     *cursor++ = partition_flags;
+    std::memcpy(cursor, &network_hash_high, sizeof(network_hash_high));
+    cursor += sizeof(network_hash_high);
+    std::memcpy(cursor, &network_hash_low, sizeof(network_hash_low));
+    cursor += sizeof(network_hash_low);
+    *cursor++ = capabilities.pipeline_protocol_version;
+    *cursor++ = capabilities.state_format_version;
+    *cursor++ = capabilities.pipeline_role;
     return message;
 }
 
@@ -399,24 +426,24 @@ WorkerRegistration parse_worker_registration_message(const Message &message)
         throw ProtocolError("REGISTER_WORKER payload is shorter than its model name");
     }
     const std::size_t suffix_size = message.payload.size() - base_size;
-    if (suffix_size != 0 && suffix_size != kPartitionSuffixSize)
+    const std::size_t expected_suffix =
+        registration.capabilities.protocol_version >= 4 ? kPartitionSuffixSize + kPipelineSuffixSize
+        : registration.capabilities.protocol_version >= 3 ? kPartitionSuffixSize
+                                                          : 0;
+    if (suffix_size != expected_suffix)
     {
         throw ProtocolError("REGISTER_WORKER payload size does not match its model name");
     }
-    if (suffix_size != 0 && registration.capabilities.protocol_version < 3)
+    if (registration.capabilities.protocol_version < 3 && suffix_size != 0)
     {
         throw ProtocolError("partition metadata requires protocol version 3");
-    }
-    if (registration.capabilities.protocol_version >= 3 && suffix_size == 0)
-    {
-        throw ProtocolError("protocol version 3 registration is missing partition metadata");
     }
     registration.capabilities.model.assign(reinterpret_cast<const char *>(cursor), model_size);
     if (!is_valid_utf8(registration.capabilities.model))
     {
         throw ProtocolError("worker model name is not valid UTF-8");
     }
-    if (suffix_size == kPartitionSuffixSize)
+    if (registration.capabilities.protocol_version >= 3)
     {
         cursor += model_size;
         std::uint32_t network_layers = 0;
@@ -451,6 +478,27 @@ WorkerRegistration parse_worker_registration_message(const Message &message)
                  registration.capabilities.last_layer != 0)
         {
             throw ProtocolError("non-partitioning worker advertised a layer range");
+        }
+
+        if (registration.capabilities.protocol_version >= 4)
+        {
+            std::uint32_t network_hash_high = 0;
+            std::uint32_t network_hash_low = 0;
+            std::memcpy(&network_hash_high, cursor, sizeof(network_hash_high));
+            cursor += sizeof(network_hash_high);
+            std::memcpy(&network_hash_low, cursor, sizeof(network_hash_low));
+            cursor += sizeof(network_hash_low);
+            registration.capabilities.model_hash =
+                (static_cast<std::uint64_t>(ntohl(network_hash_high)) << 32) |
+                static_cast<std::uint64_t>(ntohl(network_hash_low));
+            registration.capabilities.pipeline_protocol_version = *cursor++;
+            registration.capabilities.state_format_version = *cursor++;
+            registration.capabilities.pipeline_role = *cursor++;
+            if ((registration.capabilities.pipeline_role &
+                 ~(kPipelineRoleFirst | kPipelineRoleLast)) != 0)
+            {
+                throw ProtocolError("worker pipeline role contains unknown flags");
+            }
         }
     }
     return registration;
@@ -611,6 +659,575 @@ std::uint32_t parse_cancel_request(const Message &message)
 namespace
 {
 
+constexpr std::uint32_t kMaxPipelineTokens = 4096;
+constexpr std::uint32_t kMaxPipelineEmbd = 65536;
+constexpr std::size_t kPipelineActivationHeader = 3 * sizeof(std::uint32_t) + 1;
+constexpr std::size_t kPipelineOutputHeader = 2 * sizeof(std::uint32_t) + 1 + sizeof(std::uint32_t);
+
+void put_u32(std::vector<std::uint8_t> &out, std::size_t offset, std::uint32_t value)
+{
+    const std::uint32_t network = htonl(value);
+    std::memcpy(out.data() + offset, &network, sizeof(network));
+}
+
+std::uint32_t get_u32(const std::vector<std::uint8_t> &in, std::size_t offset)
+{
+    std::uint32_t network = 0;
+    std::memcpy(&network, in.data() + offset, sizeof(network));
+    return ntohl(network);
+}
+
+void put_float(std::vector<std::uint8_t> &out, std::size_t offset, float value)
+{
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    put_u32(out, offset, bits);
+}
+
+float get_float(const std::vector<std::uint8_t> &in, std::size_t offset)
+{
+    const std::uint32_t bits = get_u32(in, offset);
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+} // namespace
+
+Message make_pipeline_setup(const PipelineSetup &setup)
+{
+    if (setup.request_id == 0)
+    {
+        throw ProtocolError("pipeline request id must be non-zero");
+    }
+    if (setup.max_tokens == 0 || setup.max_tokens > kMaxGenerationTokens)
+    {
+        throw ProtocolError("pipeline max_tokens must be between 1 and 256");
+    }
+    if (!setup.prompt.empty() && !is_valid_utf8(setup.prompt))
+    {
+        throw ProtocolError("pipeline prompt is not valid UTF-8");
+    }
+    if (setup.prefix_tokens.size() > kMaxPipelineTokens)
+    {
+        throw ProtocolError("pipeline prefix is too long");
+    }
+    const std::size_t payload_size = 4 * sizeof(std::uint32_t) + setup.prompt.size() +
+                                     sizeof(std::int32_t) * setup.prefix_tokens.size();
+    if (payload_size > kMaxPayloadSize)
+    {
+        throw ProtocolError("pipeline setup exceeds the 1 MiB payload limit");
+    }
+
+    Message message{MessageType::PipelineSetup, {}};
+    message.payload.resize(payload_size);
+    put_u32(message.payload, 0, setup.request_id);
+    put_u32(message.payload, sizeof(std::uint32_t), setup.max_tokens);
+    put_u32(message.payload,
+            2 * sizeof(std::uint32_t),
+            static_cast<std::uint32_t>(setup.prompt.size()));
+    std::memcpy(message.payload.data() + 3 * sizeof(std::uint32_t),
+                setup.prompt.data(),
+                setup.prompt.size());
+    std::size_t offset = 3 * sizeof(std::uint32_t) + setup.prompt.size();
+    put_u32(message.payload, offset, static_cast<std::uint32_t>(setup.prefix_tokens.size()));
+    offset += sizeof(std::uint32_t);
+    for (const std::int32_t token : setup.prefix_tokens)
+    {
+        if (token < 0)
+        {
+            throw ProtocolError("pipeline prefix token must be non-negative");
+        }
+        put_u32(message.payload, offset, static_cast<std::uint32_t>(token));
+        offset += sizeof(std::uint32_t);
+    }
+    return message;
+}
+
+PipelineSetup parse_pipeline_setup(const Message &message)
+{
+    if (message.type != MessageType::PipelineSetup)
+    {
+        throw ProtocolError("expected a PIPELINE_SETUP message");
+    }
+    if (message.payload.size() < 4 * sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_SETUP must contain request id, max_tokens, and prompt");
+    }
+    PipelineSetup setup;
+    setup.request_id = get_u32(message.payload, 0);
+    setup.max_tokens = get_u32(message.payload, sizeof(std::uint32_t));
+    const std::uint32_t prompt_size = get_u32(message.payload, 2 * sizeof(std::uint32_t));
+    if (setup.request_id == 0)
+    {
+        throw ProtocolError("pipeline request id must be non-zero");
+    }
+    if (setup.max_tokens == 0 || setup.max_tokens > kMaxGenerationTokens)
+    {
+        throw ProtocolError("pipeline max_tokens must be between 1 and 256");
+    }
+    const std::size_t prompt_offset = 3 * sizeof(std::uint32_t);
+    if (prompt_size > message.payload.size() - prompt_offset - sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_SETUP prompt length is invalid");
+    }
+    setup.prompt.assign(reinterpret_cast<const char *>(message.payload.data() + prompt_offset),
+                        prompt_size);
+    if (!setup.prompt.empty() && !is_valid_utf8(setup.prompt))
+    {
+        throw ProtocolError("pipeline prompt is not valid UTF-8");
+    }
+    const std::size_t prefix_offset = prompt_offset + prompt_size;
+    const std::uint32_t prefix_count = get_u32(message.payload, prefix_offset);
+    if (prefix_count > kMaxPipelineTokens)
+    {
+        throw ProtocolError("pipeline prefix is too long");
+    }
+    const std::size_t expected = prefix_offset + sizeof(std::uint32_t) +
+                                 sizeof(std::int32_t) * static_cast<std::size_t>(prefix_count);
+    if (message.payload.size() != expected)
+    {
+        throw ProtocolError("PIPELINE_SETUP prefix length is invalid");
+    }
+    setup.prefix_tokens.resize(prefix_count);
+    std::size_t offset = prefix_offset + sizeof(std::uint32_t);
+    for (std::int32_t &token : setup.prefix_tokens)
+    {
+        token = static_cast<std::int32_t>(get_u32(message.payload, offset));
+        if (token < 0)
+        {
+            throw ProtocolError("pipeline prefix token must be non-negative");
+        }
+        offset += sizeof(std::uint32_t);
+    }
+    return setup;
+}
+
+Message make_pipeline_activation(const PipelineActivation &activation)
+{
+    if (activation.request_id == 0)
+    {
+        throw ProtocolError("pipeline activation request id must be non-zero");
+    }
+    if (activation.n_tokens == 0 || activation.n_tokens > kMaxPipelineTokens)
+    {
+        throw ProtocolError("pipeline activation token count is invalid");
+    }
+    if (activation.n_embd == 0 || activation.n_embd > kMaxPipelineEmbd)
+    {
+        throw ProtocolError("pipeline activation embedding size is invalid");
+    }
+    if (activation.positions.size() != activation.n_tokens)
+    {
+        throw ProtocolError("pipeline activation positions do not match token count");
+    }
+    const std::size_t element_count =
+        static_cast<std::size_t>(activation.n_tokens) * activation.n_embd;
+    if (activation.data.size() != element_count)
+    {
+        throw ProtocolError("pipeline activation data does not match shape");
+    }
+    const std::size_t payload_size = kPipelineActivationHeader +
+                                     sizeof(std::int32_t) * activation.n_tokens +
+                                     sizeof(float) * element_count;
+    if (payload_size > kMaxPayloadSize)
+    {
+        throw ProtocolError("pipeline activation exceeds the 1 MiB payload limit");
+    }
+
+    Message message{MessageType::PipelineActivation, {}};
+    message.payload.resize(payload_size);
+    put_u32(message.payload, 0, activation.request_id);
+    put_u32(message.payload, sizeof(std::uint32_t), activation.n_tokens);
+    put_u32(message.payload, 2 * sizeof(std::uint32_t), activation.n_embd);
+    message.payload[3 * sizeof(std::uint32_t)] = activation.final_chunk ? 1U : 0U;
+    std::size_t offset = kPipelineActivationHeader;
+    for (const std::int32_t position : activation.positions)
+    {
+        put_u32(message.payload, offset, static_cast<std::uint32_t>(position));
+        offset += sizeof(std::uint32_t);
+    }
+    for (const float value : activation.data)
+    {
+        put_float(message.payload, offset, value);
+        offset += sizeof(std::uint32_t);
+    }
+    return message;
+}
+
+PipelineActivation parse_pipeline_activation(const Message &message)
+{
+    if (message.type != MessageType::PipelineActivation)
+    {
+        throw ProtocolError("expected a PIPELINE_ACTIVATION message");
+    }
+    if (message.payload.size() < kPipelineActivationHeader)
+    {
+        throw ProtocolError("PIPELINE_ACTIVATION is too short");
+    }
+    PipelineActivation activation;
+    activation.request_id = get_u32(message.payload, 0);
+    activation.n_tokens = get_u32(message.payload, sizeof(std::uint32_t));
+    activation.n_embd = get_u32(message.payload, 2 * sizeof(std::uint32_t));
+    const std::uint8_t flags = message.payload[3 * sizeof(std::uint32_t)];
+    activation.final_chunk = (flags & 1U) != 0;
+    if (activation.request_id == 0)
+    {
+        throw ProtocolError("pipeline activation request id must be non-zero");
+    }
+    if (activation.n_tokens == 0 || activation.n_tokens > kMaxPipelineTokens)
+    {
+        throw ProtocolError("pipeline activation token count is invalid");
+    }
+    if (activation.n_embd == 0 || activation.n_embd > kMaxPipelineEmbd)
+    {
+        throw ProtocolError("pipeline activation embedding size is invalid");
+    }
+    const std::size_t element_count =
+        static_cast<std::size_t>(activation.n_tokens) * activation.n_embd;
+    const std::size_t expected = kPipelineActivationHeader +
+                                 sizeof(std::int32_t) * activation.n_tokens +
+                                 sizeof(float) * element_count;
+    if (message.payload.size() != expected)
+    {
+        throw ProtocolError("PIPELINE_ACTIVATION payload size is invalid");
+    }
+    activation.positions.resize(activation.n_tokens);
+    activation.data.resize(element_count);
+    std::size_t offset = kPipelineActivationHeader;
+    for (std::int32_t &position : activation.positions)
+    {
+        position = static_cast<std::int32_t>(get_u32(message.payload, offset));
+        offset += sizeof(std::uint32_t);
+    }
+    for (float &value : activation.data)
+    {
+        value = get_float(message.payload, offset);
+        offset += sizeof(std::uint32_t);
+    }
+    return activation;
+}
+
+Message make_pipeline_token(const PipelineToken &token)
+{
+    if (token.request_id == 0)
+    {
+        throw ProtocolError("pipeline token request id must be non-zero");
+    }
+    if (token.token < 0)
+    {
+        throw ProtocolError("pipeline token id must be non-negative");
+    }
+    Message message{MessageType::PipelineToken, {}};
+    message.payload.resize(2 * sizeof(std::uint32_t));
+    put_u32(message.payload, 0, token.request_id);
+    put_u32(message.payload, sizeof(std::uint32_t), static_cast<std::uint32_t>(token.token));
+    return message;
+}
+
+PipelineToken parse_pipeline_token(const Message &message)
+{
+    if (message.type != MessageType::PipelineToken ||
+        message.payload.size() != 2 * sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_TOKEN must contain a request id and a token");
+    }
+    PipelineToken token;
+    token.request_id = get_u32(message.payload, 0);
+    token.token = static_cast<std::int32_t>(get_u32(message.payload, sizeof(std::uint32_t)));
+    if (token.request_id == 0)
+    {
+        throw ProtocolError("pipeline token request id must be non-zero");
+    }
+    if (token.token < 0)
+    {
+        throw ProtocolError("pipeline token id must be non-negative");
+    }
+    return token;
+}
+
+Message make_pipeline_output(const PipelineOutput &output)
+{
+    if (output.request_id == 0)
+    {
+        throw ProtocolError("pipeline output request id must be non-zero");
+    }
+    if (!is_valid_utf8(output.text))
+    {
+        throw ProtocolError("pipeline output is not valid UTF-8");
+    }
+    if (output.text.size() > kMaxPayloadSize - kPipelineOutputHeader)
+    {
+        throw ProtocolError("pipeline output exceeds the 1 MiB payload limit");
+    }
+    Message message{MessageType::PipelineOutput, {}};
+    message.payload.resize(kPipelineOutputHeader + output.text.size());
+    put_u32(message.payload, 0, output.request_id);
+    put_u32(message.payload, sizeof(std::uint32_t), static_cast<std::uint32_t>(output.token));
+    std::uint8_t flags = 0;
+    if (output.final)
+    {
+        flags |= 1U;
+    }
+    if (output.cancelled)
+    {
+        flags |= 2U;
+    }
+    message.payload[2 * sizeof(std::uint32_t)] = flags;
+    put_u32(message.payload,
+            2 * sizeof(std::uint32_t) + 1,
+            static_cast<std::uint32_t>(output.text.size()));
+    std::memcpy(
+        message.payload.data() + kPipelineOutputHeader, output.text.data(), output.text.size());
+    return message;
+}
+
+PipelineOutput parse_pipeline_output(const Message &message)
+{
+    if (message.type != MessageType::PipelineOutput)
+    {
+        throw ProtocolError("expected a PIPELINE_OUTPUT message");
+    }
+    if (message.payload.size() < kPipelineOutputHeader)
+    {
+        throw ProtocolError("PIPELINE_OUTPUT is too short");
+    }
+    PipelineOutput output;
+    output.request_id = get_u32(message.payload, 0);
+    output.token = static_cast<std::int32_t>(get_u32(message.payload, sizeof(std::uint32_t)));
+    const std::uint8_t flags = message.payload[2 * sizeof(std::uint32_t)];
+    output.final = (flags & 1U) != 0;
+    output.cancelled = (flags & 2U) != 0;
+    const std::uint32_t text_size = get_u32(message.payload, 2 * sizeof(std::uint32_t) + 1);
+    if (output.request_id == 0)
+    {
+        throw ProtocolError("pipeline output request id must be non-zero");
+    }
+    if (text_size != message.payload.size() - kPipelineOutputHeader)
+    {
+        throw ProtocolError("PIPELINE_OUTPUT text length is invalid");
+    }
+    output.text.assign(
+        reinterpret_cast<const char *>(message.payload.data() + kPipelineOutputHeader), text_size);
+    if (!is_valid_utf8(output.text))
+    {
+        throw ProtocolError("pipeline output is not valid UTF-8");
+    }
+    return output;
+}
+
+Message make_pipeline_ready(std::uint32_t request_id)
+{
+    if (request_id == 0)
+    {
+        throw ProtocolError("pipeline ready request id must be non-zero");
+    }
+    Message message{MessageType::PipelineReady, {}};
+    message.payload.resize(sizeof(std::uint32_t));
+    put_u32(message.payload, 0, request_id);
+    return message;
+}
+
+std::uint32_t parse_pipeline_ready(const Message &message)
+{
+    if (message.type != MessageType::PipelineReady ||
+        message.payload.size() != sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_READY must contain one request id");
+    }
+    const std::uint32_t request_id = get_u32(message.payload, 0);
+    if (request_id == 0)
+    {
+        throw ProtocolError("pipeline ready request id must be non-zero");
+    }
+    return request_id;
+}
+
+Message make_pipeline_cancel(std::uint32_t request_id)
+{
+    if (request_id == 0)
+    {
+        throw ProtocolError("pipeline cancel request id must be non-zero");
+    }
+    Message message{MessageType::PipelineCancel, {}};
+    message.payload.resize(sizeof(std::uint32_t));
+    put_u32(message.payload, 0, request_id);
+    return message;
+}
+
+std::uint32_t parse_pipeline_cancel(const Message &message)
+{
+    if (message.type != MessageType::PipelineCancel ||
+        message.payload.size() != sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_CANCEL must contain one request id");
+    }
+    const std::uint32_t request_id = get_u32(message.payload, 0);
+    if (request_id == 0)
+    {
+        throw ProtocolError("pipeline cancel request id must be non-zero");
+    }
+    return request_id;
+}
+
+namespace
+{
+
+constexpr std::size_t kPipelineStateHeader = 5 * sizeof(std::uint32_t) + 1 + sizeof(std::uint32_t);
+constexpr std::uint32_t kMaxPipelineState = 64U * 1024U * 1024U;
+
+void validate_pipeline_state(const PipelineState &state)
+{
+    if (state.request_id == 0 || state.checkpoint_id == 0)
+    {
+        throw ProtocolError("pipeline state ids must be non-zero");
+    }
+    if (state.total_size == 0 || state.total_size > kMaxPipelineState)
+    {
+        throw ProtocolError("pipeline state size is invalid");
+    }
+    if (state.offset > state.total_size || state.data.size() > state.total_size - state.offset)
+    {
+        throw ProtocolError("pipeline state chunk is out of range");
+    }
+    if (state.final && state.offset + state.data.size() != state.total_size)
+    {
+        throw ProtocolError("final pipeline state chunk is incomplete");
+    }
+    if (!state.final && state.data.empty())
+    {
+        throw ProtocolError("pipeline state chunk is empty");
+    }
+}
+
+Message make_state_message(MessageType type, const PipelineState &state)
+{
+    validate_pipeline_state(state);
+    if (state.data.size() > kMaxPayloadSize - kPipelineStateHeader)
+    {
+        throw ProtocolError("pipeline state chunk exceeds the 1 MiB payload limit");
+    }
+    Message message{type, {}};
+    message.payload.resize(kPipelineStateHeader + state.data.size());
+    put_u32(message.payload, 0, state.request_id);
+    put_u32(message.payload, sizeof(std::uint32_t), state.checkpoint_id);
+    put_u32(message.payload, 2 * sizeof(std::uint32_t), state.position);
+    put_u32(message.payload, 3 * sizeof(std::uint32_t), state.total_size);
+    put_u32(message.payload, 4 * sizeof(std::uint32_t), state.offset);
+    message.payload[5 * sizeof(std::uint32_t)] = state.final ? 1U : 0U;
+    put_u32(message.payload,
+            5 * sizeof(std::uint32_t) + 1,
+            static_cast<std::uint32_t>(state.data.size()));
+    std::memcpy(
+        message.payload.data() + kPipelineStateHeader, state.data.data(), state.data.size());
+    return message;
+}
+
+PipelineState parse_state_message(const Message &message, MessageType expected)
+{
+    if (message.type != expected || message.payload.size() < kPipelineStateHeader)
+    {
+        throw ProtocolError("invalid pipeline state message");
+    }
+    PipelineState state;
+    state.request_id = get_u32(message.payload, 0);
+    state.checkpoint_id = get_u32(message.payload, sizeof(std::uint32_t));
+    state.position = get_u32(message.payload, 2 * sizeof(std::uint32_t));
+    state.total_size = get_u32(message.payload, 3 * sizeof(std::uint32_t));
+    state.offset = get_u32(message.payload, 4 * sizeof(std::uint32_t));
+    state.final = (message.payload[5 * sizeof(std::uint32_t)] & 1U) != 0;
+    const std::uint32_t data_size = get_u32(message.payload, 5 * sizeof(std::uint32_t) + 1);
+    if (data_size != message.payload.size() - kPipelineStateHeader)
+    {
+        throw ProtocolError("pipeline state data length is invalid");
+    }
+    state.data.assign(message.payload.begin() + kPipelineStateHeader, message.payload.end());
+    validate_pipeline_state(state);
+    return state;
+}
+
+} // namespace
+
+Message make_pipeline_checkpoint(const PipelineCheckpoint &checkpoint)
+{
+    if (checkpoint.request_id == 0 || checkpoint.checkpoint_id == 0)
+    {
+        throw ProtocolError("pipeline checkpoint ids must be non-zero");
+    }
+    Message message{MessageType::PipelineCheckpoint, {}};
+    message.payload.resize(2 * sizeof(std::uint32_t));
+    put_u32(message.payload, 0, checkpoint.request_id);
+    put_u32(message.payload, sizeof(std::uint32_t), checkpoint.checkpoint_id);
+    return message;
+}
+
+PipelineCheckpoint parse_pipeline_checkpoint(const Message &message)
+{
+    if (message.type != MessageType::PipelineCheckpoint ||
+        message.payload.size() != 2 * sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_CHECKPOINT must contain two ids");
+    }
+    PipelineCheckpoint checkpoint;
+    checkpoint.request_id = get_u32(message.payload, 0);
+    checkpoint.checkpoint_id = get_u32(message.payload, sizeof(std::uint32_t));
+    if (checkpoint.request_id == 0 || checkpoint.checkpoint_id == 0)
+    {
+        throw ProtocolError("pipeline checkpoint ids must be non-zero");
+    }
+    return checkpoint;
+}
+
+Message make_pipeline_state(const PipelineState &state)
+{
+    return make_state_message(MessageType::PipelineState, state);
+}
+
+PipelineState parse_pipeline_state(const Message &message)
+{
+    return parse_state_message(message, MessageType::PipelineState);
+}
+
+Message make_pipeline_restore(const PipelineState &state)
+{
+    return make_state_message(MessageType::PipelineRestore, state);
+}
+
+PipelineState parse_pipeline_restore(const Message &message)
+{
+    return parse_state_message(message, MessageType::PipelineRestore);
+}
+
+Message make_pipeline_restore_prepare(std::uint32_t request_id)
+{
+    if (request_id == 0)
+    {
+        throw ProtocolError("pipeline restore request id must be non-zero");
+    }
+    Message message{MessageType::PipelineRestorePrepare, {}};
+    message.payload.resize(sizeof(std::uint32_t));
+    put_u32(message.payload, 0, request_id);
+    return message;
+}
+
+std::uint32_t parse_pipeline_restore_prepare(const Message &message)
+{
+    if (message.type != MessageType::PipelineRestorePrepare ||
+        message.payload.size() != sizeof(std::uint32_t))
+    {
+        throw ProtocolError("PIPELINE_RESTORE_PREPARE must contain one request id");
+    }
+    const std::uint32_t request_id = get_u32(message.payload, 0);
+    if (request_id == 0)
+    {
+        throw ProtocolError("pipeline restore request id must be non-zero");
+    }
+    return request_id;
+}
+
+namespace
+{
+
 Message make_checkpoint_message(MessageType type, const CacheCheckpoint &checkpoint)
 {
     if (checkpoint.key == 0)
@@ -658,8 +1275,7 @@ CacheCheckpoint parse_checkpoint_message(MessageType expected, const Message &me
     checkpoint.key = (static_cast<std::uint64_t>(ntohl(values[0])) << 32) | ntohl(values[1]);
     checkpoint.stage = ntohl(values[2]);
     checkpoint.tokens = ntohl(values[3]);
-    checkpoint.revision =
-        (static_cast<std::uint64_t>(ntohl(values[4])) << 32) | ntohl(values[5]);
+    checkpoint.revision = (static_cast<std::uint64_t>(ntohl(values[4])) << 32) | ntohl(values[5]);
     if (checkpoint.key == 0)
     {
         throw ProtocolError("checkpoint key must be non-zero");

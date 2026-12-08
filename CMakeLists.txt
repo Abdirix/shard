@@ -42,6 +42,8 @@ install(PROGRAMS scripts/generate-dev-certs.sh
 install(FILES README.md LICENSE DESTINATION share/doc/shard)
 install(FILES docs/validation.md DESTINATION share/doc/shard/docs)
 install(FILES docs/gpu-validation.md DESTINATION share/doc/shard/docs)
+install(FILES docs/pipeline-validation.md DESTINATION share/doc/shard/docs)
+install(FILES docs/fault-tolerance.md DESTINATION share/doc/shard/docs)
 
 if(SHARD_BUILD_WORKER)
     set(LLAMA_CPP_SOURCE "$ENV{LLAMA_CPP_SOURCE}" CACHE PATH
@@ -51,6 +53,27 @@ if(SHARD_BUILD_WORKER)
             "llama.cpp source not found. Enter `nix develop` or pass "
             "-DLLAMA_CPP_SOURCE=/path/to/llama.cpp. For protocol-only builds, "
             "pass -DSHARD_BUILD_WORKER=OFF.")
+    endif()
+
+    # The pipeline engine needs layer-range and hidden-state hooks. Apply the
+    # vendored patch to a writable copy when the source is still upstream.
+    set(SHARD_LLAMA_SOURCE "${LLAMA_CPP_SOURCE}")
+    file(READ "${LLAMA_CPP_SOURCE}/include/llama.h" SHARD_LLAMA_HEADER)
+    if(NOT SHARD_LLAMA_HEADER MATCHES "pipeline_first_layer")
+        set(SHARD_LLAMA_PATCHED "${CMAKE_BINARY_DIR}/llama-patched")
+        message(STATUS "Applying llama pipeline patch to ${SHARD_LLAMA_PATCHED}")
+        file(REMOVE_RECURSE "${SHARD_LLAMA_PATCHED}")
+        file(COPY "${LLAMA_CPP_SOURCE}/" DESTINATION "${SHARD_LLAMA_PATCHED}")
+        execute_process(COMMAND chmod -R u+w "${SHARD_LLAMA_PATCHED}")
+        execute_process(
+            COMMAND patch -p1 -d "${SHARD_LLAMA_PATCHED}"
+            INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/patches/llama-pipeline.patch"
+            RESULT_VARIABLE SHARD_PATCH_RESULT)
+        if(NOT SHARD_PATCH_RESULT EQUAL 0)
+            message(FATAL_ERROR
+                "Could not apply patches/llama-pipeline.patch to llama.cpp")
+        endif()
+        set(SHARD_LLAMA_SOURCE "${SHARD_LLAMA_PATCHED}")
     endif()
 
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -70,12 +93,13 @@ if(SHARD_BUILD_WORKER)
                 CACHE STRING "" FORCE)
         endif()
     endif()
-    add_subdirectory("${LLAMA_CPP_SOURCE}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
+    add_subdirectory("${SHARD_LLAMA_SOURCE}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
 
     add_executable(shard-worker
         worker/main.cpp
         worker/options.cpp
         worker/inference.cpp
+        worker/pipeline.cpp
     )
     target_link_libraries(shard-worker PRIVATE shard_common llama)
     target_compile_options(shard-worker PRIVATE -Wall -Wextra -Wpedantic)
@@ -103,6 +127,11 @@ if(SHARD_BUILD_TESTS)
     target_link_libraries(worker-options-tests PRIVATE shard_common)
     target_compile_options(worker-options-tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME worker-options COMMAND worker-options-tests)
+
+    add_executable(pipeline-protocol-tests tests/pipeline_protocol_test.cpp)
+    target_link_libraries(pipeline-protocol-tests PRIVATE shard_common)
+    target_compile_options(pipeline-protocol-tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pipeline-protocol COMMAND pipeline-protocol-tests)
 
     if(SHARD_BUILD_WORKER AND NOT SHARD_ENABLE_CUDA)
         add_executable(inference-guard-tests
@@ -141,6 +170,6 @@ if(SHARD_BUILD_TESTS)
         COMMAND registration-tests ${CMAKE_CURRENT_BINARY_DIR}/test-certs)
     set_tests_properties(registration PROPERTIES FIXTURES_REQUIRED tls_certificates)
 
-    set_tests_properties(protocol partition network worker-options registry scheduler tls-certificates tls registration
+    set_tests_properties(protocol partition network worker-options pipeline-protocol registry scheduler tls-certificates tls registration
         PROPERTIES TIMEOUT 10)
 endif()

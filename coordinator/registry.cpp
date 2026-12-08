@@ -171,6 +171,101 @@ PartitionPlan WorkerRegistry::partition_plan(std::uint32_t total_layers,
     return plan;
 }
 
+PipelineTopology WorkerRegistry::pipeline_topology(std::uint32_t total_layers,
+                                                   std::string_view model,
+                                                   std::uint64_t required_model_hash) const
+{
+    if (total_layers == 0)
+    {
+        throw std::invalid_argument("pipeline layer count must be positive");
+    }
+    std::vector<WorkerRecord> candidates;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto &worker : workers_)
+        {
+            if (!worker.capabilities.partitioning ||
+                worker.capabilities.model_layers != total_layers)
+            {
+                continue;
+            }
+            if (!model.empty() && worker.capabilities.model != model)
+            {
+                continue;
+            }
+            if (required_model_hash != 0 && worker.capabilities.model_hash != required_model_hash)
+            {
+                continue;
+            }
+            candidates.push_back(worker);
+        }
+    }
+    std::sort(candidates.begin(),
+              candidates.end(),
+              [](const WorkerRecord &left, const WorkerRecord &right)
+              {
+                  if (left.capabilities.first_layer != right.capabilities.first_layer)
+                  {
+                      return left.capabilities.first_layer < right.capabilities.first_layer;
+                  }
+                  return left.identity < right.identity;
+              });
+
+    PipelineTopology topology;
+    topology.total_layers = total_layers;
+    std::uint32_t expected_first = 0;
+    for (const auto &worker : candidates)
+    {
+        const LayerRange range{worker.capabilities.first_layer, worker.capabilities.last_layer};
+        if (topology.stages.empty() || topology.stages.back().layers.first != range.first ||
+            topology.stages.back().layers.last != range.last)
+        {
+            if (range.first != expected_first)
+            {
+                throw std::runtime_error("pipeline worker ranges are not contiguous");
+            }
+            if (worker.capabilities.model_hash == 0)
+            {
+                throw std::runtime_error("pipeline worker did not advertise a model hash");
+            }
+            topology.stages.push_back({range, {worker}, worker.capabilities.model_hash});
+            expected_first = range.last + 1;
+        }
+        else
+        {
+            auto &stage = topology.stages.back();
+            if (stage.model_hash != worker.capabilities.model_hash)
+            {
+                throw std::runtime_error("pipeline replicas have different model hashes");
+            }
+            stage.replicas.push_back(worker);
+        }
+    }
+    if (topology.stages.empty())
+    {
+        throw std::runtime_error("no pipeline stages are registered");
+    }
+    if (expected_first != total_layers)
+    {
+        throw std::runtime_error("pipeline worker ranges do not cover the model");
+    }
+    // Keep the least-busy replica first; the rest are standbys.
+    for (auto &stage : topology.stages)
+    {
+        std::stable_sort(stage.replicas.begin(),
+                         stage.replicas.end(),
+                         [](const WorkerRecord &left, const WorkerRecord &right)
+                         {
+                             if (left.active_jobs != right.active_jobs)
+                             {
+                                 return left.active_jobs < right.active_jobs;
+                             }
+                             return left.identity < right.identity;
+                         });
+    }
+    return topology;
+}
+
 std::size_t WorkerRegistry::active_job_count() const
 {
     std::lock_guard lock(mutex_);

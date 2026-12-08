@@ -165,6 +165,7 @@ shard::WorkerCapabilities partition_stage(const std::string &model,
     capabilities.model_layers = total;
     capabilities.first_layer = first;
     capabilities.last_layer = last;
+    capabilities.model_hash = 0xABCDULL;
     return capabilities;
 }
 
@@ -201,6 +202,31 @@ void test_partition_plan()
     expect_error([&] { (void)gapped.partition_plan(24, "model.gguf"); }, "not contiguous");
 }
 
+void test_pipeline_topology()
+{
+    shard::WorkerRegistry registry;
+    (void)registry.register_worker(
+        {"stage-a", "a", {"10.0.0.2", 9001}, partition_stage("model.gguf", 16, 0, 7)});
+    (void)registry.register_worker(
+        {"stage-b", "b", {"10.0.0.3", 9002}, partition_stage("model.gguf", 16, 0, 7)});
+    (void)registry.register_worker(
+        {"stage-c", "c", {"10.0.0.4", 9003}, partition_stage("model.gguf", 16, 8, 15)});
+
+    const shard::PipelineTopology topology = registry.pipeline_topology(16);
+    CHECK(topology.stages.size() == 2);
+    CHECK(topology.stages[0].layers.first == 0);
+    CHECK(topology.stages[0].layers.last == 7);
+    CHECK(topology.stages[0].replicas.size() == 2);
+    CHECK(topology.stages[0].replicas.front().identity == "stage-a");
+    CHECK(topology.stages[1].replicas.size() == 1);
+    CHECK(topology.stages[1].replicas.front().identity == "stage-c");
+
+    auto wrong_hash = partition_stage("model.gguf", 16, 0, 7);
+    wrong_hash.model_hash = 0xFFFFULL;
+    (void)registry.register_worker({"stage-d", "d", {"10.0.0.5", 9004}, wrong_hash});
+    expect_error([&] { (void)registry.pipeline_topology(16); }, "different model hashes");
+}
+
 } // namespace
 
 int main()
@@ -209,6 +235,7 @@ int main()
     test_last_seen_and_lease_pruning();
     test_capacity_and_matching();
     test_partition_plan();
+    test_pipeline_topology();
     if (failures != 0)
     {
         std::cerr << failures << " registry test(s) failed\n";
